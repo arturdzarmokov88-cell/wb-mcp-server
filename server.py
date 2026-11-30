@@ -533,7 +533,7 @@ async def wb_check_connection() -> dict:
                 await asyncio.sleep(1)
         return name, f"нет связи после 3 попыток: {err}"
 
-    result = dict(await asyncio.gather(*(ping(n, h) for n, h in HOSTS.items())))
+    result = dict(await asyncio.gather(*(ping(n, h) for n, h in {**HOSTS, "supplies": EXTRA_HOSTS["supplies"]}.items())))
     result["запись_отзывы"] = "включена" if ENABLE_FEEDBACK_WRITE else "выключена"
     result["запись_цены"] = "включена" if ENABLE_PRICE_WRITE else "выключена"
     result["запись_реклама"] = "включена" if ENABLE_ADS_WRITE else "выключена"
@@ -1317,13 +1317,91 @@ async def wb_api_read(service: str, path: str, params: dict | None = None) -> di
     if not path.startswith("/") or ".." in path or "://" in path or "?" in path:
         return {"error": "path должен начинаться с «/» и не содержать «..», «?» и адреса сайта. "
                          "Параметры передавайте в params."}
-    data = await wb_request(service, "GET", path, params=params or {}, cache=True, cache_ttl=60)
+    try:
+        data = await wb_request(service, "GET", path, params=params or {}, cache=True, cache_ttl=60)
+    except WBError as e:
+        return {"error": str(e)}
     text = json.dumps(data, ensure_ascii=False)
     if len(text) > _MAX_RAW_CHARS:
         return {"truncated": True, "total_chars": len(text),
                 "hint": "Ответ слишком большой: сузьте период или используйте limit/offset в params.",
                 "data_head": text[:_MAX_RAW_CHARS]}
     return {"data": data}
+
+
+# ---------------------------------------------------------------------------
+# Поставки FBW (только чтение)
+# ---------------------------------------------------------------------------
+# Создание поставки в официальном API WB не описано, поэтому здесь только чтение:
+# склады, коэффициенты приёмки, опции приёмки, список поставок и их состав.
+# Нужен токен с категорией «Поставки». Лимиты WB: опции приёмки 6 запросов в минуту.
+
+
+async def _supplies_call(method: str, path: str, **kw: Any) -> dict:
+    try:
+        return {"data": await wb_request("supplies", method, path, **kw)}
+    except WBError as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
+async def get_fbw_warehouses() -> dict:
+    """Список складов WB, куда можно везти поставки FBW (ID, название, адрес)."""
+    return await _supplies_call("GET", "/api/v1/warehouses", cache=True, cache_ttl=3600)
+
+
+@mcp.tool()
+async def get_acceptance_coefficients(warehouse_ids: str | None = None, only_available: bool = True) -> dict:
+    """Коэффициенты приёмки на ближайшие 14 дней. warehouse_ids — ID складов через запятую
+    (без него — все). only_available=true оставляет только дни, когда можно привезти
+    (коэффициент 0 или 1 и разгрузка разрешена)."""
+    res = await _supplies_call("GET", "/api/v1/acceptance/coefficients",
+                               params={"warehouseIDs": warehouse_ids}, cache=True, cache_ttl=300)
+    if "error" in res or not only_available:
+        return res
+    rows = [r for r in (res.get("data") or []) if r.get("allowUnload") and r.get("coefficient") in (0, 1)]
+    return {"count": len(rows), "data": rows,
+            "note": "Показаны только доступные дни: коэффициент 0 (бесплатно) или 1, разгрузка разрешена."}
+
+
+@mcp.tool()
+async def get_acceptance_options(items: list[dict], warehouse_id: int | None = None) -> dict:
+    """Какие склады и типы упаковки (короба, монопаллета, суперсейф) доступны для набора товаров.
+    items: [{"barcode": "...", "quantity": число}], до 5000 позиций. warehouse_id — если нужен один склад.
+    Ничего не создаёт."""
+    if not items or len(items) > 5000:
+        return {"error": "Нужно от 1 до 5000 позиций вида {barcode, quantity}."}
+    body = []
+    for it in items:
+        bc, q = str(it.get("barcode") or "").strip(), it.get("quantity")
+        if not bc or not isinstance(q, int) or not 1 <= q <= 999999:
+            return {"error": f"Неверная позиция {it}: нужен barcode и целое quantity от 1 до 999999."}
+        body.append({"barcode": bc, "quantity": q})
+    return await _supplies_call("POST", "/api/v1/acceptance/options", params={"warehouseID": warehouse_id}, body=body)
+
+
+@mcp.tool()
+async def get_fbw_supplies(date_from: str, date_till: str, date_type: str = "factDate",
+                           status_ids: list[int] | None = None, limit: int = 100) -> dict:
+    """Список поставок FBW за период (YYYY-MM-DD). date_type: factDate, createDate, supplyDate или updatedDate.
+    status_ids: 1 не запланирована, 2 запланирована, 3 разгрузка разрешена, 4 идёт приёмка, 5 принята,
+    6 выгружена на воротах (без фильтра — все статусы)."""
+    body: dict[str, Any] = {"dates": [{"from": date_from, "till": date_till, "type": date_type}]}
+    if status_ids:
+        body["statusIDs"] = status_ids
+    return await _supplies_call("POST", "/api/v1/supplies", params={"limit": max(1, min(limit, 1000)), "offset": 0}, body=body)
+
+
+@mcp.tool()
+async def get_fbw_supply(supply_id: int, with_goods: bool = True, with_package: bool = False) -> dict:
+    """Детали одной поставки FBW: склад, статус, даты, тип упаковки. with_goods добавляет состав
+    (баркоды, артикулы, принято), with_package — упаковку (короба)."""
+    out: dict[str, Any] = {"supply": await _supplies_call("GET", f"/api/v1/supplies/{supply_id}")}
+    if with_goods:
+        out["goods"] = await _supplies_call("GET", f"/api/v1/supplies/{supply_id}/goods", params={"limit": 1000, "offset": 0})
+    if with_package:
+        out["package"] = await _supplies_call("GET", f"/api/v1/supplies/{supply_id}/package")
+    return out
 
 
 # ---------------------------------------------------------------------------
