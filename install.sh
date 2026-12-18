@@ -43,6 +43,8 @@ ENABLE_PRICE_WRITE=false
 MAX_PRICE_CHANGE_PCT=20
 MAX_DISCOUNT_PCT=70
 ENABLE_ADS_WRITE=false
+ENABLE_AUTONOMOUS_AD_MINUS=false
+WB_AUTONOMOUS_ADS_TARGETS=[]
 MAX_BID_CHANGE_PCT=30
 EOF
 fi
@@ -72,3 +74,4 @@ echo
 echo " Добавьте его в Claude: настройки -> Коннекторы ->"
 echo " добавить пользовательский коннектор."
 echo "=============================================================="
+

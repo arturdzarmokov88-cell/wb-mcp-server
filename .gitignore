@@ -1,2 +1,6 @@
 conf.d/
 __pycache__/
+
+.env
+.env.*
+!.env.example
