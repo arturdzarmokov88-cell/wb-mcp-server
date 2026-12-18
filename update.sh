@@ -14,6 +14,8 @@ add_default() { grep -q "^$1=" .env || echo "$1=$2" >> .env; }
 add_default ENABLE_FEEDBACK_WRITE false
 add_default ENABLE_PRICE_WRITE false
 add_default ENABLE_ADS_WRITE false
+add_default ENABLE_AUTONOMOUS_AD_MINUS false
+add_default WB_AUTONOMOUS_ADS_TARGETS '[]'
 add_default MAX_PRICE_CHANGE_PCT 20
 add_default MAX_DISCOUNT_PCT 70
 add_default MAX_BID_CHANGE_PCT 30
@@ -38,7 +40,7 @@ unset NEW_TOKEN
 echo
 echo "== 2. Изменения в кабинете =="
 echo "   Ответы на отзывы и вопросы, цены и скидки, реклама (ставки, пауза/запуск, минус-фразы)."
-echo "   Любое изменение Claude сможет применить только после вашего подтверждения в чате."
+echo "   Обычные изменения требуют подтверждения. Отдельная автономная чистка настраивается владельцем в .env (см. README)."
 echo "   Для этого токен WB должен быть создан БЕЗ галочки «Только на чтение»."
 read -r -p "   Включить изменения? [y/N]: " ANSWER
 if [[ "${ANSWER:-}" =~ ^[YyДд] ]]; then
@@ -87,3 +89,4 @@ echo
 echo " Если адрес изменился: в Claude удалите старый коннектор"
 echo " и добавьте этот."
 echo "=============================================================="
+

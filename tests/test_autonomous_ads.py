@@ -1,0 +1,211 @@
+"""Offline unit and integration tests. No network, token or seller account needed."""
+import asyncio
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+import autonomous_ads as policy
+
+
+def row(q, views=20, clicks=1, atbs=0, orders=0):
+    return dict(norm_query=q, views=views, clicks=clicks, atbs=atbs, orders=orders)
+
+
+class PolicyTests(unittest.TestCase):
+    def test_exact_allowed_targets(self):
+        data = '[{"campaign_id":1,"nm_id":2,"profile":"winter_boy_denim"}]'
+        self.assertEqual(policy.parse_targets(data), {(1, 2): "winter_boy_denim"})
+        for bad in ("[]", "{}", "bad", '[{"campaign_id":true,"nm_id":2,"profile":"winter_boy_denim"}]',
+                    '[{"campaign_id":1,"nm_id":2,"profile":"all"}]',
+                    '[' + data[1:-1] + ',' + data[1:-1] + ']'):
+            with self.subTest(bad=bad), self.assertRaises(policy.PolicyError):
+                policy.parse_targets(bad)
+
+    def test_regression_denim(self):
+        rows = [row('синий подарочный набор'), row('шапка синяя зимняя для мальчика'),
+                row('шапка бини детская для мальчика'), row('шапка зимняя для мальчика без завязок'),
+                row('шапка для мальчика', views=568), row('подарок мальчику', atbs=1),
+                row('шапка для девочки', orders=1), row('шапка зимняя для мальчика 1'),
+                row('шапка для мальчика осень зима'), row('подарочный набор шапка и снуд'),
+                row('шапка для девочки', views=3)]
+        # Duplicate rows are rejected rather than trusting one row's zero orders.
+        with self.assertRaises(policy.PolicyError):
+            policy.plan(rows, [], 'winter_boy_denim')
+        out = policy.plan(rows[:-1], [], 'winter_boy_denim')
+        self.assertEqual([x['phrase'] for x in out['candidates']], ['синий подарочный набор'])
+        self.assertEqual({x['phrase'] for x in out['review']}, {'шапка для мальчика', 'подарок мальчику', 'шапка для девочки'})
+
+    def test_regression_graphite(self):
+        rows = [row(q) for q in ['подарки на новый год 2027 детям подросткам',
+                                 'детская новогодняя шапка для мальчика',
+                                 'наборы на новый год для девочек подростков',
+                                 'набор на новый год для подростков', 'черная шапка и снуд для девочки']]
+        rows.extend([row('новогодние подарки на 2027 год подросткам', atbs=1),
+                     row('шапка для юноши'), row('шапка женская зимняя для мальчика 10 лет'),
+                     row('шапки мальчики демисезон'), row('шапка для мальчика зима 10 лет', orders=8),
+                     row('шапка 2027')])
+        out = policy.plan(rows, [], 'demi_boy_graphite')
+        self.assertEqual(len(out['candidates']), 5)
+        self.assertEqual([x['phrase'] for x in out['review']], ['новогодние подарки на 2027 год подросткам'])
+
+    def test_missing_and_invalid_metrics_never_write(self):
+        for value in (None, float('nan'), float('inf'), -1, True, '0', 0.5):
+            with self.subTest(value=value):
+                out = policy.plan([row('синий подарочный набор', orders=value)], [], 'winter_boy_denim')
+                self.assertEqual(out['candidates'], [])
+
+    def test_skip_existing(self):
+        self.assertEqual(policy.plan([row('подарок')], ['подарок'], 'winter_boy_denim')['candidates'], [])
+
+    def test_archive_full_exact_and_bounded(self):
+        self.assertEqual(policy.archived_to_remove("cannot exclude archived presets: 'foo', 'bar'", ['foo','bar','keep'], ['new']), ['foo','bar'])
+        for error in (None, "cannot exclude archived presets: 'foo',", "cannot exclude archived presets: 'foo' blah",
+                      "cannot exclude archived presets: 'foo', 'bar', 'baz', 'qux'", "cannot exclude archived presets: 'new'",
+                      "cannot exclude archived presets: 'unknown'"):
+            with self.subTest(error=error), self.assertRaises(policy.PolicyError):
+                policy.archived_to_remove(error, ['foo','bar','baz','qux'], ['new'])
+
+    def test_preserve_list(self):
+        self.assertEqual(policy.desired_minus(['a','b','c'], ['x'], ['b']), ['a','c','x'])
+        with self.assertRaises(policy.PolicyError):
+            policy.desired_minus(['a'], [], ['a'])
+        with self.assertRaises(policy.PolicyError):
+            policy.desired_minus([str(i) for i in range(1000)], ['too many'])
+
+
+class StubMCP:
+    def __init__(self, **kw): pass
+    def tool(self, *args, **kw): return lambda f: f
+    def custom_route(self, *args, **kw): return lambda f: f
+    def streamable_http_app(self, **kw): return types.SimpleNamespace(router=types.SimpleNamespace())
+
+
+class ServerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        modules = {
+            'httpx2': types.ModuleType('httpx2'),
+            'mcp.server.mcpserver': types.SimpleNamespace(MCPServer=StubMCP),
+            'mcp.server.transport_security': types.SimpleNamespace(TransportSecuritySettings=lambda **kw: None),
+        }
+        env = {'WB_API_TOKEN': 'fake-test-token', 'MCP_SECRET': 'z'*32, 'DB_PATH': self.temp.name+'/test.db',
+               'ENABLE_SYNC':'false','ENABLE_ADS_WRITE':'true','ENABLE_AUTONOMOUS_AD_MINUS':'true',
+               'WB_AUTONOMOUS_ADS_TARGETS':json.dumps([{'campaign_id':1,'nm_id':2,'profile':'winter_boy_denim'}])}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, env):
+            spec = importlib.util.spec_from_file_location('server_offline_test', pathlib.Path(__file__).parents[1]/'server.py')
+            self.server = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.server)
+        self.addCleanup(lambda: self.server._db_conn.close() if self.server._db_conn else None)
+        self.current=['already', 'archive']
+        self.rows=[row('синий подарочный набор')]
+        self.writes=[]
+        self.error=None
+        self.fail_read=False
+        self.fail_write_without_change=False
+        async def fake_request(service, method, path, **kwargs):
+            if path == '/api/advert/v2/adverts':
+                return {'adverts':[{'id':1,'status':9,'nm_settings':[{'nm_id':2}]}]}
+            if path == '/adv/v0/normquery/stats':
+                return {'stats':[{'advert_id':1,'nm_id':2,'stats':self.rows}]}
+            if path == '/adv/v0/normquery/get-minus':
+                if self.fail_read: raise self.server.WBError('read failed')
+                return {'items':[{'advert_id':1,'nm_id':2,'norm_queries':list(self.current)}]}
+            if path == '/adv/v0/normquery/set-minus':
+                self.writes.append(kwargs['body'])
+                if self.error:
+                    e, self.error = self.error, None
+                    raise e
+                if not self.fail_write_without_change:
+                    self.current=list(kwargs['body']['norm_queries'])
+                return {}
+            raise AssertionError('unexpected API call: '+path)
+        self.server.wb_request=fake_request
+
+    async def test_preview_disabled_and_wrong_target(self):
+        s=self.server
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2))['status'],'preview')
+        self.assertEqual(self.writes,[])
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,3,True))['status'],'blocked')
+        s.ENABLE_AUTONOMOUS_AD_MINUS=False
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual(self.writes,[])
+
+    async def test_apply_and_readback(self):
+        s=self.server
+        out=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(out['status'],'verified')
+        self.assertEqual(out['added'],['синий подарочный набор'])
+        self.assertEqual(self.current,['already','archive','синий подарочный набор'])
+        self.assertEqual(len(self.writes),1)
+        self.assertEqual((await s.get_autonomous_ad_cleanup_log())['runs'][0]['state'],'verified')
+        self.rows.append(row('подарок мальчику'))
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual(len(self.writes),1)
+
+    async def test_archived_retry(self):
+        s=self.server
+        self.error=s.WBError('400',status_code=400,detail="cannot exclude archived presets: 'archive'")
+        out=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(out['status'],'verified')
+        self.assertEqual(out['removed'],['archive'])
+        self.assertEqual(len(self.writes),2)
+        self.assertEqual(self.current,['already','синий подарочный набор'])
+
+    async def test_archive_over_limit_stops(self):
+        s=self.server
+        self.current=['a','b','c','d','keep']
+        self.error=s.WBError('400',status_code=400,detail="cannot exclude archived presets: 'a', 'b', 'c', 'd'")
+        out=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(out['status'],'unchanged')
+        self.assertEqual(len(self.writes),1)
+        self.assertEqual(self.current,['a','b','c','d','keep'])
+
+    async def test_502_no_blind_retry(self):
+        s=self.server
+        self.error=s.WBError('502',status_code=502)
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'unchanged')
+        self.assertEqual(len(self.writes),1)
+
+    async def test_http_success_without_change_not_verified(self):
+        s=self.server
+        self.fail_write_without_change=True
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'unchanged')
+        self.assertEqual(len(self.writes),1)
+
+    async def test_missing_or_changed_manual_snapshot(self):
+        s=self.server
+        pre=await s.prepare_ad_minus(1,2,['manual'],[])
+        self.assertIn('confirmation_code',pre)
+        self.current.append('other-writer')
+        out=await s.apply_change(pre['confirmation_code'])
+        self.assertIn('error',out)
+        self.assertEqual(self.writes,[])
+        pre=await s.prepare_ad_minus(1,2,['manual'],[])
+        out=await s.apply_change(pre['confirmation_code'])
+        self.assertEqual(out['status'],'выполнено')
+        self.assertEqual(self.current,['already','archive','other-writer','manual'])
+
+    async def test_mutating_get_blocked(self):
+        s=self.server
+        for path in ('/adv/v0/start','/adv/v0/pause','/adv/v0/stop','/adv/v0/delete','/adv//v0/./start','/adv/v0/%73tart'):
+            self.assertIn('error',await s.wb_api_read('advert',path))
+        self.assertEqual(self.writes,[])
+
+    async def test_maximum_additions_and_no_data(self):
+        s=self.server
+        self.rows=[row('подарок номер '+str(i)) for i in range(11)]
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual(self.writes,[])
+        self.rows=[row('подарок', orders=None)]
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'no_changes')
+        self.assertEqual(self.writes,[])
+
+if __name__ == '__main__':
+    unittest.main()
