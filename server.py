@@ -8,13 +8,11 @@ API-ключ WB хранится только здесь, в переменны�
 отзывы, вопросы.
 Запись (выключена по умолчанию, включается переменными окружения):
 ответы на отзывы и вопросы, изменение цен и скидок.
-Любая запись идёт в два шага: prepare_* показывает «было → станет»
-и выдаёт код подтверждения, apply_change применяет изменение
-только с этим кодом. Код живёт 10 минут.
-
-Код подтверждения подписан (HMAC), поэтому работает и в бессерверном
-режиме (Яндекс Serverless Containers), где экземпляры сервера
-могут перезапускаться между запросами.
+Обычная запись идёт в два шага: prepare_* показывает «было → станет»
+и выдаёт одноразовый код в SQLite (10 минут); apply_change применяет
+только согласованное изменение. Отдельная автономная чистка включается
+владельцем на VPS для конкретных связок кампания/товар; настройки
+разрешений клиента сохраняются.
 """
 
 from __future__ import annotations
@@ -41,6 +39,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+import autonomous_ads as auto_ads
+
 # ---------------------------------------------------------------------------
 # Настройки из переменных окружения
 # ---------------------------------------------------------------------------
@@ -52,6 +52,9 @@ PORT = int(os.environ.get("PORT", "8080"))
 ENABLE_FEEDBACK_WRITE = os.environ.get("ENABLE_FEEDBACK_WRITE", "false").lower() == "true"
 ENABLE_PRICE_WRITE = os.environ.get("ENABLE_PRICE_WRITE", "false").lower() == "true"
 ENABLE_ADS_WRITE = os.environ.get("ENABLE_ADS_WRITE", "false").lower() == "true"
+# Owner-provisioned policy; no remote tool can change it. Off by default.
+ENABLE_AUTONOMOUS_AD_MINUS = os.environ.get("ENABLE_AUTONOMOUS_AD_MINUS", "false").lower() == "true"
+AUTONOMOUS_ADS_TARGETS = os.environ.get("WB_AUTONOMOUS_ADS_TARGETS", "[]")
 # Максимальное изменение рекламной ставки за один раз, в процентах.
 MAX_BID_CHANGE_PCT = float(os.environ.get("MAX_BID_CHANGE_PCT", "30"))
 # Максимальное изменение цены за один раз, в процентах (вверх или вниз).
@@ -120,7 +123,10 @@ CACHE_TTL = 65
 
 
 class WBError(Exception):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None, detail: str | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = detail
 
 
 async def wb_request(
@@ -167,7 +173,15 @@ async def wb_request(
     if resp.status_code == 401:
         raise WBError("WB отклонил токен (401): токен неверный, истёк или не имеет доступа к этому разделу.")
     if resp.status_code >= 400:
-        raise WBError(f"Ошибка WB {resp.status_code}: {resp.text[:500]}")
+        # Keep the original display limit, but preserve complete structured detail
+        # for the strict archived-preset repair policy.
+        try:
+            body_error = resp.json()
+        except ValueError:
+            body_error = None
+        detail = body_error.get("detail") if isinstance(body_error, dict) else None
+        raise WBError(f"Ошибка WB {resp.status_code}: {resp.text[:500]}",
+                      status_code=resp.status_code, detail=detail if isinstance(detail, str) else None)
 
     try:
         data = resp.json() if resp.content else None
@@ -227,6 +241,11 @@ CREATE TABLE IF NOT EXISTS funnel_daily (
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS cost_price (
   nm_id INTEGER PRIMARY KEY, vendor_code TEXT, cost_rub REAL NOT NULL, updated TEXT
+);
+CREATE TABLE IF NOT EXISTS autonomous_ad_runs (
+  day TEXT NOT NULL, advert_id INTEGER NOT NULL, nm_id INTEGER NOT NULL,
+  created TEXT NOT NULL, updated TEXT NOT NULL, state TEXT NOT NULL, details TEXT NOT NULL,
+  PRIMARY KEY (day, advert_id, nm_id)
 );
 CREATE TABLE IF NOT EXISTS pending (
   code TEXT PRIMARY KEY, action TEXT NOT NULL, payload TEXT NOT NULL,
@@ -506,7 +525,12 @@ mcp = MCPServer(
         "Инструменты кабинета продавца Wildberries. "
         "Изменения выполняются в два шага: prepare_* возвращает предпросмотр и код, "
         "apply_change применяет. Перед apply_change всегда показывай пользователю "
-        "предпросмотр и получай его явное согласие."
+        "предпросмотр и получай его явное согласие. "
+        "Отдельный инструмент autonomous_ad_minus_cleanup выполняет только явно описанную "
+        "политику владельца, включённую на VPS; по умолчанию ничего не пишет. "
+        "Соблюдай настройки разрешений клиента и все его запросы подтверждения. "
+        "Обычные prepare_* и apply_change не изменены: цены и другие операции требуют "
+        "предпросмотра и явного согласия. Финансы — чтение; вывода средств нет."
     ),
 )
 
@@ -1314,9 +1338,13 @@ async def wb_api_read(service: str, path: str, params: dict | None = None) -> di
     Токен должен иметь доступ к разделу. Длинные ответы обрезаются."""
     if service not in ALL_HOSTS:
         return {"error": f"Неизвестный раздел {service}. Доступны: {', '.join(ALL_HOSTS)}"}
-    if not path.startswith("/") or ".." in path or "://" in path or "?" in path:
+    if not path.startswith("/") or ".." in path or "://" in path or "?" in path or "%" in path or "#" in path or "\\" in path:
         return {"error": "path должен начинаться с «/» и не содержать «..», «?» и адреса сайта. "
                          "Параметры передавайте в params."}
+    # Several official WB advertising GET endpoints actually write state.
+    normalized = "/" + "/".join(p for p in path.lower().split("/") if p and p != ".")
+    if service == "advert" and normalized in {"/adv/v0/start", "/adv/v0/pause", "/adv/v0/stop", "/adv/v0/delete"}:
+        return {"error": "Этот GET-метод меняет состояние рекламы. Используйте подтверждаемую операцию управления."}
     try:
         data = await wb_request(service, "GET", path, params=params or {}, cache=True, cache_ttl=60)
     except WBError as e:
@@ -1872,6 +1900,210 @@ async def prepare_ad_bid(campaign_id: int, nm_id: int, new_bid_rub: float, place
     )
 
 
+# --- Scoped, owner-enabled autonomous cleanup -----------------------------
+# Full-list WB writes must not race with ordinary approved changes in this process.
+_ad_minus_write_lock = asyncio.Lock()
+
+
+async def _read_minus_exact(campaign_id: int, nm_id: int) -> list[str]:
+    data = await wb_request("advert", "POST", "/adv/v0/normquery/get-minus",
+                            body={"items": [{"advert_id": campaign_id, "nm_id": nm_id}]})
+    items = (data or {}).get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise auto_ads.PolicyError("Не удалось подтвердить полный список минус-фраз WB.")
+    matches = [m for m in items if isinstance(m, dict) and m.get("nm_id") == nm_id
+               and m.get("advert_id", campaign_id) == campaign_id]
+    if len(matches) != 1:
+        raise auto_ads.PolicyError("WB не вернул однозначный список для выбранной связки.")
+    values = matches[0].get("norm_queries")
+    if not isinstance(values, list) or not all(isinstance(p, str) and p for p in values) or len(values) != len(set(values)):
+        raise auto_ads.PolicyError("Некорректный или неполный список минус-фраз WB.")
+    return values
+
+
+async def _send_minus(campaign_id: int, nm_id: int, wanted: list[str]) -> None:
+    await wb_request("advert", "POST", "/adv/v0/normquery/set-minus",
+                     body={"advert_id": campaign_id, "nm_id": nm_id, "norm_queries": wanted})
+
+
+async def _minus_readback(campaign_id: int, nm_id: int, before: list[str], wanted: list[str]) -> dict:
+    """Never infer successful writes from HTTP status alone; never blindly retry."""
+    try:
+        actual = await _read_minus_exact(campaign_id, nm_id)
+    except Exception as e:
+        return {"status": "unknown", "error": f"Контрольное чтение не удалось ({type(e).__name__})."}
+    actual_set, before_set, wanted_set = set(actual), set(before), set(wanted)
+    state = "verified" if actual_set == wanted_set else ("unchanged" if actual_set == before_set else "unknown")
+    return {"status": state, "minus_after": len(actual),
+            "added": sorted(actual_set - before_set), "removed": sorted(before_set - actual_set),
+            "missing_expected": sorted(wanted_set - actual_set), "unexpected": sorted(actual_set - wanted_set)}
+
+
+async def _apply_confirmed_minus(payload: dict) -> dict:
+    campaign_id, nm_id = payload["advert_id"], payload["nm_id"]
+    base, wanted = payload.get("base_minus"), payload["norm_queries"]
+    if not isinstance(base, list):
+        return {"error": "Предпросмотр создан старой версией. Подготовьте изменение заново."}
+    async with _ad_minus_write_lock:
+        try:
+            fresh = await _read_minus_exact(campaign_id, nm_id)
+        except (WBError, auto_ads.PolicyError) as e:
+            return {"error": str(e)}
+        if set(fresh) != set(base):
+            return {"error": "Список изменился после предпросмотра; подготовьте новое согласование."}
+        err = None
+        try:
+            await _send_minus(campaign_id, nm_id, wanted)
+        except Exception as e:
+            err = str(e) if isinstance(e, WBError) else type(e).__name__
+        result = await _minus_readback(campaign_id, nm_id, fresh, wanted)
+        if err:
+            result["wb_error"] = err
+        if result["status"] == "verified":
+            result["status"] = "выполнено"
+        else:
+            result["error"] = "Изменение не подтверждено повторным чтением; не повторяйте запись вслепую."
+        return result
+
+
+def _autonomous_targets() -> dict[tuple[int, int], str]:
+    if not (ENABLE_AUTONOMOUS_AD_MINUS and ENABLE_ADS_WRITE):
+        raise auto_ads.PolicyError("Автономная чистка выключена владельцем на сервере.")
+    return auto_ads.parse_targets(AUTONOMOUS_ADS_TARGETS)
+
+
+@mcp.tool()
+async def get_autonomous_ad_policy() -> dict:
+    """Читает параметры автономной чистки. Не меняет права, настройки или данные WB."""
+    try:
+        targets = _autonomous_targets()
+    except auto_ads.PolicyError as e:
+        return {"enabled": False, "reason": str(e)}
+    return {"enabled": True,
+            "targets": [{"campaign_id": c, "nm_id": n, "profile": p} for (c, n), p in targets.items()],
+            "max_new_minus_per_day": auto_ads.MAX_ADDITIONS, "max_archived_per_run": auto_ads.MAX_ARCHIVED,
+            "operations": ["ad_minus_cleanup"], "other_writes": "manual_confirmation"}
+
+
+def _claim_auto_run(day: str, campaign_id: int, nm_id: int, details: dict) -> bool:
+    """Reserve at most one write attempt per target/day, even after restart."""
+    with _db_lock:
+        conn = _db()
+        now = _now_iso()
+        cur = conn.execute("INSERT OR IGNORE INTO autonomous_ad_runs(day, advert_id, nm_id, created, updated, state, details) VALUES (?,?,?,?,?,?,?)",
+                           (day, campaign_id, nm_id, now, now, "planned", json.dumps(details, ensure_ascii=False)))
+        conn.commit()
+        return cur.rowcount == 1
+
+
+async def _record_auto_run(day: str, campaign_id: int, nm_id: int, state: str, details: dict) -> None:
+    await adb_write("UPDATE autonomous_ad_runs SET updated=?, state=?, details=? WHERE day=? AND advert_id=? AND nm_id=?",
+                    [(_now_iso(), state, json.dumps(details, ensure_ascii=False), day, campaign_id, nm_id)])
+
+
+@mcp.tool()
+async def get_autonomous_ad_cleanup_log(limit: int = 20) -> dict:
+    """Читает постоянный журнал автономных попыток записи (без ключей доступа)."""
+    rows = await adb_query("SELECT day, advert_id, nm_id, created, updated, state, details FROM autonomous_ad_runs ORDER BY created DESC LIMIT ?",
+                           [max(1, min(limit, 100))])
+    for r in rows:
+        r["details"] = json.loads(r["details"])
+    return {"runs": rows}
+
+
+async def _read_autonomous_stats(campaign_id: int, nm_id: int, date_from: str, date_to: str) -> list[dict]:
+    # Deliberately use the complete, uncached raw result. The public reporting
+    # tool limits top_phrases to 200 even if asked for more.
+    raw = await wb_request("advert", "POST", "/adv/v0/normquery/stats",
+                           body={"from": date_from, "to": date_to,
+                                 "items": [{"advert_id": campaign_id, "nm_id": nm_id}]})
+    stats = (raw or {}).get("stats") if isinstance(raw, dict) else None
+    if not isinstance(stats, list):
+        raise auto_ads.PolicyError("Нет полной статистики кластеров WB.")
+    matched = [s for s in stats if isinstance(s, dict) and s.get("nm_id") == nm_id
+               and s.get("advert_id", campaign_id) == campaign_id]
+    if len(matched) != 1 or not isinstance(matched[0].get("stats"), list):
+        raise auto_ads.PolicyError("Статистика выбранной связки отсутствует или неоднозначна.")
+    return matched[0]["stats"]
+
+
+@mcp.tool()
+async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: bool = False) -> dict:
+    """Автономная ЧИСТКА С ЗАПИСЬЮ в WB при execute=true; execute=false только предпросмотр.
+    Допустима исключительно для связки и профиля, заранее явно разрешённых владельцем в конфигурации VPS.
+    Учитывает свежую трёхдневную статистику, исключает лишь очевидный мусор без корзин и заказов,
+    максимум 10 новых минусов и 3 архивных за запуск; никакого произвольного add/remove.
+    Перед записью отвечает за соблюдение разрешений приложения: если клиент требует согласие, его необходимо получить.
+    Не меняет ставки, состав, цены, карточки, бюджеты или финансы. Проверяет результат и ведёт журнал.
+    """
+    try:
+        targets = _autonomous_targets()
+        profile = targets.get((campaign_id, nm_id))
+        if profile is None:
+            raise auto_ads.PolicyError("Связка не разрешена владельцем для автономной чистки.")
+        end = _today()
+        start = (end - timedelta(days=2)).isoformat()
+        day = end.isoformat()
+        async with _ad_minus_write_lock:
+            adverts = await _get_adverts(ids=[campaign_id])
+            advert = next((a for a in adverts if a.get("id") == campaign_id), None)
+            if not advert or advert.get("status") != 9 or not any(n.get("nm_id") == nm_id for n in advert.get("nm_settings") or []):
+                raise auto_ads.PolicyError("Активная кампания с указанным товаром не подтверждена.")
+            rows = await _read_autonomous_stats(campaign_id, nm_id, start, day)
+            before = await _read_minus_exact(campaign_id, nm_id)
+            report = auto_ads.plan(rows, before, profile)
+            report.update({"campaign_id": campaign_id, "nm_id": nm_id, "profile": profile,
+                           "period": f"{start} — {day}", "execute": execute})
+            additions = [r["phrase"] for r in report["candidates"]]
+            if len(additions) > auto_ads.MAX_ADDITIONS:
+                return {**report, "status": "blocked", "error": "Слишком много новых минусов для автономной записи; требуется решение владельца."}
+            if not additions:
+                return {**report, "status": "no_changes"}
+            wanted = auto_ads.desired_minus(before, additions)
+            if not execute:
+                return {**report, "status": "preview", "minus_after_planned": len(wanted)}
+            # Refuse to write without an initially durable journal. Limit attempts
+            # across calls, not just within a single tool invocation.
+            journal = {"report": report, "base_minus": before, "wanted_minus": wanted, "archived_removed": []}
+            if not await asyncio.to_thread(_claim_auto_run, day, campaign_id, nm_id, journal):
+                return {**report, "status": "blocked", "error": "Автономная попытка записи для этой связки сегодня уже была. Проверьте журнал."}
+            error = None
+            archived: list[str] = []
+            try:
+                await _send_minus(campaign_id, nm_id, wanted)
+            except WBError as e:
+                error = str(e)
+                if e.status_code == 400 and isinstance(e.detail, str) and e.detail.startswith("cannot exclude archived presets:"):
+                    try:
+                        archived = auto_ads.archived_to_remove(e.detail, before, additions)
+                        fresh = await _read_minus_exact(campaign_id, nm_id)
+                        if set(fresh) != set(before):
+                            raise auto_ads.PolicyError("Список изменился после отказа WB; повтор запрещён.")
+                        wanted = auto_ads.desired_minus(before, additions, archived)
+                        journal.update({"wanted_minus": wanted, "archived_removed": archived, "first_error": error})
+                        # Commit repair intent before the only permitted retry.
+                        await _record_auto_run(day, campaign_id, nm_id, "repair_planned", journal)
+                        await _send_minus(campaign_id, nm_id, wanted)
+                        error = None
+                    except Exception as repair_error:
+                        error = str(repair_error) if isinstance(repair_error, (WBError, auto_ads.PolicyError)) else type(repair_error).__name__
+            except Exception as e:
+                error = type(e).__name__
+            result = await _minus_readback(campaign_id, nm_id, before, wanted)
+            if error:
+                result["wb_error"] = error
+            journal["result"] = result
+            try:
+                await _record_auto_run(day, campaign_id, nm_id, result["status"], journal)
+            except Exception:
+                # The durable intent remains; subsequent writes today are blocked.
+                result["journal_error"] = "Не удалось сохранить итог; требуется ручная сверка журнала."
+            audit.info("AUTONOMOUS ad_minus campaign=%s nm=%s status=%s", campaign_id, nm_id, result["status"])
+            return {**report, **result}
+    except (WBError, auto_ads.PolicyError) as e:
+        return {"status": "blocked", "error": str(e)}
+
+
 @mcp.tool()
 async def prepare_ad_minus(campaign_id: int, nm_id: int, add: list[str] | None = None,
                            remove: list[str] | None = None) -> dict:
@@ -1883,21 +2115,14 @@ async def prepare_ad_minus(campaign_id: int, nm_id: int, add: list[str] | None =
     remove = [p.strip() for p in (remove or []) if p.strip()]
     if not add and not remove:
         return {"error": "Укажите фразы в add и/или remove."}
-    data = await wb_request("advert", "POST", "/adv/v0/normquery/get-minus",
-                            body={"items": [{"advert_id": campaign_id, "nm_id": nm_id}]})
-    current = []
-    for m in (data or {}).get("items") or []:
-        if m.get("nm_id") == nm_id:
-            current = m.get("norm_queries") or []
-    new = [p for p in current if p not in remove] + [p for p in add if p not in current]
-    if len(new) > 1000:
-        return {"error": "У товара может быть не больше 1000 минус-фраз."}
-    if current and not new:
-        return {"error": "Такое изменение удалит все минус-фразы. Если это нужно, подтвердите отдельно — "
-                         "уберите фразы по частям, оставив хотя бы одну, или попросите пользователя явно."}
+    try:
+        current = await _read_minus_exact(campaign_id, nm_id)
+        new = auto_ads.desired_minus(current, list(dict.fromkeys(add)), remove)
+    except (WBError, auto_ads.PolicyError) as e:
+        return {"error": str(e)}
     return await _new_confirmation(
         "ad_minus",
-        {"advert_id": campaign_id, "nm_id": nm_id, "norm_queries": new},
+        {"advert_id": campaign_id, "nm_id": nm_id, "norm_queries": new, "base_minus": current},
         {
             "кампания": campaign_id,
             "товар": nm_id,
@@ -2273,7 +2498,9 @@ async def apply_change(confirmation_code: str) -> dict:
         elif action == "ad_minus":
             if not ENABLE_ADS_WRITE:
                 return {"error": "Управление рекламой выключено."}
-            await wb_request("advert", "POST", "/adv/v0/normquery/set-minus", body=payload)
+            res = await _apply_confirmed_minus(payload)
+            audit.info("MANUAL ad_minus code=%s result=%s", confirmation_code, json.dumps(res, ensure_ascii=False))
+            return res
         elif action == "ad_bids":
             if not ENABLE_ADS_WRITE:
                 return {"error": "Управление рекламой выключено."}
@@ -2349,3 +2576,4 @@ if __name__ == "__main__":
     # access_log выключен, чтобы секретный путь не попадал в логи хостинга.
     uvicorn.run(app, host="0.0.0.0", port=PORT, proxy_headers=True,
                 forwarded_allow_ips="*", access_log=False)
+
