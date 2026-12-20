@@ -207,5 +207,94 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'no_changes')
         self.assertEqual(self.writes,[])
 
+    async def test_owner_disabled_and_protected_price_not_consumed(self):
+        s=self.server
+        code,_=s._db_pending_add("price_change", {"nmID":2,"price":2000})
+        self.assertIn("error", await s.owner_apply_prepared(code))
+        s.ENABLE_OWNER_AUTONOMY=True
+        self.assertEqual((await s.owner_apply_prepared(code))["state"], "forbidden")
+        self.assertEqual(s._db_pending_take(code)[0], "ok")
+        self.assertEqual(self.writes, [])
+
+    async def test_owner_review_bad_rating_complaint_and_duplicate(self):
+        s=self.server
+        s.ENABLE_OWNER_AUTONOMY=True
+        s.ENABLE_FEEDBACK_WRITE=True
+        fb={"id":"review","productValuation":3,"text":"Хорошая шапка","answer":None,"pros":"","cons":""}
+        writes=[]
+        async def fake(service,method,path,**kwargs):
+            if method=="GET": return {"data":dict(fb)}
+            writes.append(kwargs["body"])
+            fb["answer"]={"text":kwargs["body"]["text"]}
+            return {}
+        s.wb_request=fake
+        async def send():
+            pre=await s.prepare_feedback_answer("review","Здравствуйте! Спасибо за отзыв.")
+            return await s.owner_apply_prepared(pre["confirmation_code"])
+        self.assertEqual((await send())["status"],"blocked")
+        fb["productValuation"]=5
+        fb["text"]="Хорошая шапка, но снуд колючий"
+        self.assertEqual((await send())["status"],"blocked")
+        fb["text"]="Хорошая шапка"
+        self.assertTrue((await send())["owner_verified"])
+        self.assertEqual((await send())["status"],"blocked")
+        self.assertEqual(len(writes),1)
+
+    async def test_owner_question_unanswered_and_verified(self):
+        s=self.server
+        s.ENABLE_OWNER_AUTONOMY=True
+        s.ENABLE_FEEDBACK_WRITE=True
+        q={"id":"q","text":"Какой размер?","answer":None}
+        writes=[]
+        async def fake(service,method,path,**kwargs):
+            if method=="GET": return {"data":dict(q)}
+            writes.append(kwargs["body"])
+            q["answer"]=kwargs["body"]["answer"]
+            return {}
+        s.wb_request=fake
+        pre=await s.prepare_question_answer("q","Здравствуйте! Размер указан в карточке.")
+        result=await s.owner_apply_prepared(pre["confirmation_code"])
+        self.assertTrue(result["owner_verified"])
+        self.assertEqual(len(writes),1)
+
+    async def test_owner_ad_bid_bounds_and_daily_guard(self):
+        s=self.server
+        s.ENABLE_OWNER_AUTONOMY=True
+        a={"id":1,"status":9,"bid_type":"manual","nm_settings":[{"nm_id":2,"bids_kopecks":{"search":20000}}]}
+        writes=[]
+        async def fake(service,method,path,**kwargs):
+            if method=="GET": return {"adverts":[a]}
+            writes.append(kwargs["body"])
+            a["nm_settings"][0]["bids_kopecks"]["search"]=kwargs["body"]["bids"][0]["nm_bids"][0]["bid_kopecks"]
+            return {}
+        s.wb_request=fake
+        code,_=s._db_pending_add("ad_bid",{"advert_id":1,"nm_id":2,"placement":"search","bid_kopecks":999999})
+        self.assertEqual((await s.owner_apply_prepared(code))["status"],"blocked")
+        pre=await s.prepare_ad_bid(1,2,210,"search")
+        self.assertTrue((await s.owner_apply_prepared(pre["confirmation_code"]))["owner_verified"])
+        pre=await s.prepare_ad_bid(1,2,220,"search")
+        self.assertEqual((await s.owner_apply_prepared(pre["confirmation_code"]))["status"],"blocked")
+        self.assertEqual(len(writes),1)
+
+    async def test_owner_generic_minus_fresh_zero_and_shared_limit(self):
+        s=self.server
+        s.ENABLE_OWNER_AUTONOMY=True
+        s.AUTONOMOUS_ADS_TARGETS="[]"
+        self.rows=[row("подарок на новый год",atbs=1),row("подарок другу")]
+        pre=await s.prepare_ad_minus(1,2,["подарок на новый год"])
+        self.assertEqual((await s.owner_apply_prepared(pre["confirmation_code"]))["status"],"blocked")
+        pre=await s.prepare_ad_minus(1,2,["подарок другу"])
+        self.assertTrue((await s.owner_apply_prepared(pre["confirmation_code"]))["owner_verified"])
+        self.assertEqual(len(self.writes),1)
+
+    async def test_owner_policy_no_finance_cards_prices(self):
+        s=self.server
+        s.ENABLE_OWNER_AUTONOMY=True
+        p=await s.get_owner_action_policy()
+        self.assertNotIn("price_change",p["allowed_actions"])
+        self.assertNotIn("card_changes",p["allowed_actions"])
+        self.assertEqual(p["finance"],"read_only")
+        self.assertEqual(p["withdrawals"],"unavailable")
+
 if __name__ == '__main__':
     unittest.main()
