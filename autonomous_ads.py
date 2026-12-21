@@ -118,8 +118,8 @@ def plan(rows: list[dict[str, Any]], current: list[str], profile: str) -> dict:
     return {"candidates": candidates, "review": review, "checked": len(rows), "minus_before": len(current)}
 
 
-def archived_to_remove(detail: str | None, current: list[str], additions: list[str]) -> list[str]:
-    """Accept only the complete exact WB error and a small set of existing minus phrases.
+def archived_report(detail: str | None, current: list[str], additions: list[str]) -> list[str]:
+    """Identify exact existing minus phrases from the complete WB error.
 
     Never trust a truncated human-readable exception or remove a caller-supplied list.
     """
@@ -129,10 +129,17 @@ def archived_to_remove(detail: str | None, current: list[str], additions: list[s
     if not match:
         raise PolicyError("Нераспознанный формат ошибки архивных кластеров.")
     phrases = re.findall(r"'([^']+)'", match.group(1))
-    if not 1 <= len(phrases) <= MAX_ARCHIVED or len(set(phrases)) != len(phrases):
-        raise PolicyError("Лимит архивных кластеров превышен или список неоднозначен.")
+    if not phrases or len(set(phrases)) != len(phrases):
+        raise PolicyError("Список архивных кластеров неоднозначен.")
     if not set(phrases).issubset(current) or set(phrases) & set(additions):
         raise PolicyError("WB назвал фразу, не входящую в исходный список минусов.")
+    return phrases
+
+
+def archived_to_remove(detail: str | None, current: list[str], additions: list[str]) -> list[str]:
+    phrases = archived_report(detail, current, additions)
+    if len(phrases) > MAX_ARCHIVED:
+        raise PolicyError(f"WB назвал {len(phrases)} архивных минусов; автоматический лимит {MAX_ARCHIVED}.")
     return phrases
 
 
