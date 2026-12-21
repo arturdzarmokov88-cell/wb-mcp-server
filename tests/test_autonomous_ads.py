@@ -63,10 +63,10 @@ class PolicyTests(unittest.TestCase):
     def test_skip_existing(self):
         self.assertEqual(policy.plan([row('подарок')], ['подарок'], 'winter_boy_denim')['candidates'], [])
 
-    def test_archive_full_exact_and_bounded(self):
+    def test_archive_full_exact_without_count_limit(self):
         self.assertEqual(policy.archived_to_remove("cannot exclude archived presets: 'foo', 'bar'", ['foo','bar','keep'], ['new']), ['foo','bar'])
         for error in (None, "cannot exclude archived presets: 'foo',", "cannot exclude archived presets: 'foo' blah",
-                      "cannot exclude archived presets: 'foo', 'bar', 'baz', 'qux'", "cannot exclude archived presets: 'new'",
+                      "cannot exclude archived presets: 'foo', 'foo'", "cannot exclude archived presets: 'new'",
                       "cannot exclude archived presets: 'unknown'"):
             with self.subTest(error=error), self.assertRaises(policy.PolicyError):
                 policy.archived_to_remove(error, ['foo','bar','baz','qux'], ['new'])
@@ -158,17 +158,36 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.writes),2)
         self.assertEqual(self.current,['already','синий подарочный набор'])
 
-    async def test_archive_over_limit_stops(self):
+    async def test_eleven_archived_retry_preserves_other_minus(self):
         s=self.server
-        self.current=['a','b','c','d','keep']
-        self.error=s.WBError('400',status_code=400,detail="cannot exclude archived presets: 'a', 'b', 'c', 'd'")
+        archived=[f'archive-{i}' for i in range(11)]
+        self.current=['keep-one', *archived, 'keep-two']
+        self.error=s.WBError('400',status_code=400,detail="cannot exclude archived presets: "+", ".join(repr(x) for x in archived))
         out=await s.autonomous_ad_minus_cleanup(1,2,True)
-        self.assertEqual(out['status'],'unchanged')
+        self.assertEqual(out['status'],'verified')
+        self.assertEqual(len(self.writes),2)
+        self.assertEqual(self.current,['keep-one','keep-two','синий подарочный набор'])
+        self.assertEqual(set(out['removed']),set(archived))
+        self.assertEqual(out['archived_reported'],archived)
+        self.assertEqual(out['archived_count'],11)
+        self.assertEqual((await s.get_autonomous_ad_cleanup_log())['runs'][0]['details']['archived_reported'],archived)
+        self.assertIsNone((await s.get_autonomous_ad_policy())['max_archived_per_run'])
+
+    async def test_archive_retry_stops_if_list_changed(self):
+        s=self.server
+        original=s.wb_request
+        self.error=s.WBError('400',status_code=400,detail="cannot exclude archived presets: 'archive'")
+        async def changed(*args, **kwargs):
+            try:
+                return await original(*args, **kwargs)
+            except s.WBError:
+                self.current.append('concurrent-minus')
+                raise
+        s.wb_request=changed
+        out=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertNotEqual(out['status'],'verified')
         self.assertEqual(len(self.writes),1)
-        self.assertEqual(self.current,['a','b','c','d','keep'])
-        self.assertEqual(out['archived_reported'],['a','b','c','d'])
-        self.assertEqual(out['archived_count'],4)
-        self.assertEqual((await s.get_autonomous_ad_cleanup_log())['runs'][0]['details']['archived_reported'],['a','b','c','d'])
+        self.assertEqual(self.current,['already','archive','concurrent-minus'])
 
     async def test_archive_unknown_diagnostic_and_compact_log(self):
         s=self.server
