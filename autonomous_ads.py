@@ -11,7 +11,6 @@ import re
 from typing import Any
 
 PROFILES = {"winter_boy_denim", "demi_boy_graphite"}
-MAX_ARCHIVED = 3
 MAX_MINUS = 1000
 
 
@@ -136,10 +135,7 @@ def archived_report(detail: str | None, current: list[str], additions: list[str]
 
 
 def archived_to_remove(detail: str | None, current: list[str], additions: list[str]) -> list[str]:
-    phrases = archived_report(detail, current, additions)
-    if len(phrases) > MAX_ARCHIVED:
-        raise PolicyError(f"WB назвал {len(phrases)} архивных минусов; автоматический лимит {MAX_ARCHIVED}.")
-    return phrases
+    return archived_report(detail, current, additions)
 
 
 def desired_minus(current: list[str], additions: list[str], removed: list[str] | None = None) -> list[str]:
