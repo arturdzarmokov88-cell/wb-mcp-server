@@ -219,18 +219,31 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.rows=[row('подарок номер '+str(i), views=i+1) for i in range(11)]
         preview=await s.autonomous_ad_minus_cleanup(1,2,False)
         self.assertEqual(preview['status'],'preview')
-        self.assertEqual(len(preview['candidates']),10)
-        self.assertEqual(preview['deferred_candidates'][0]['phrase'],'подарок номер 0')
+        self.assertEqual(len(preview['candidates']),11)
+        self.assertEqual(preview['deferred_candidates'],[])
         self.assertEqual(preview['candidate_count_total'],11)
         self.assertEqual(self.writes,[])
         out=await s.autonomous_ad_minus_cleanup(1,2,True)
         self.assertEqual(out['status'],'verified')
-        self.assertEqual(len(out['added']),10)
+        self.assertEqual(len(out['added']),11)
         self.assertEqual(len(self.writes),1)
+        self.rows.append(row('подарок новый'))
         self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
         self.rows=[row('подарок', orders=None)]
         self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'no_changes')
         self.assertEqual(len(self.writes),1)
+
+    async def test_capacity_still_enforced_without_daily_count_cap(self):
+        s=self.server
+        self.current=["old-"+str(i) for i in range(999)]
+        self.rows=[row("подарок 1",views=7),row("подарок 2",views=20)]
+        p=await s.autonomous_ad_minus_cleanup(1,2,False)
+        self.assertEqual([x["phrase"] for x in p["candidates"]],["подарок 2"])
+        self.assertEqual(len(p["deferred_candidates"]),1)
+        self.current.append("old-999")
+        p=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(p["status"],"blocked")
+        self.assertEqual(self.writes,[])
 
     async def test_owner_disabled_and_protected_price_not_consumed(self):
         s=self.server

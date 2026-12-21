@@ -1996,7 +1996,7 @@ async def get_autonomous_ad_policy() -> dict:
         return {"enabled": False, "reason": str(e)}
     return {"enabled": True,
             "targets": [{"campaign_id": c, "nm_id": n, "profile": p} for (c, n), p in targets.items()],
-            "max_new_minus_per_day": auto_ads.MAX_ADDITIONS, "max_archived_per_run": auto_ads.MAX_ARCHIVED,
+            "max_new_minus_per_day": None, "max_minus_list": auto_ads.MAX_MINUS, "max_archived_per_run": auto_ads.MAX_ARCHIVED,
             "operations": ["ad_minus_cleanup"], "other_writes": "manual_confirmation"}
 
 
@@ -2054,7 +2054,7 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
     """Автономная ЧИСТКА С ЗАПИСЬЮ в WB при execute=true; execute=false только предпросмотр.
     Допустима исключительно для связки и профиля, заранее явно разрешённых владельцем в конфигурации VPS.
     Учитывает свежую трёхдневную статистику, исключает лишь очевидный мусор без корзин и заказов,
-    максимум 10 новых минусов и 3 архивных за запуск; никакого произвольного add/remove.
+    без числового дневного лимита новых минусов, в пределах ёмкости списка; максимум 3 архивных за запуск.
     Перед записью отвечает за соблюдение разрешений приложения: если клиент требует согласие, его необходимо получить.
     Не меняет ставки, состав, цены, карточки, бюджеты или финансы. Проверяет результат и ведёт журнал.
     """
@@ -2076,12 +2076,16 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
             report = auto_ads.plan(rows, before, profile)
             report.update({"campaign_id": campaign_id, "nm_id": nm_id, "profile": profile,
                            "period": f"{start} — {day}", "execute": execute})
-            # Select the largest wasted exposure first; remaining phrases are
-            # re-evaluated from fresh stats on the next day, never blindly queued.
+            # Include every safe candidate subject only to the total list capacity.
+            # If approaching capacity, prefer wasted exposure and leave the rest
+            # for review without deleting existing exclusions.
             ranked = sorted(report["candidates"], key=lambda r: (-r["views"], -r["clicks"], r["phrase"]))
-            report["candidates"] = ranked[:auto_ads.MAX_ADDITIONS]
-            report["deferred_candidates"] = ranked[auto_ads.MAX_ADDITIONS:]
+            free = max(0, auto_ads.MAX_MINUS - len(before))
+            report["candidates"] = ranked[:free]
+            report["deferred_candidates"] = ranked[free:]
             report["candidate_count_total"] = len(ranked)
+            if ranked and not free:
+                return {**report, "status": "blocked", "error": "Достигнут предел общего списка минусов; требуется решение владельца."}
             additions = [r["phrase"] for r in report["candidates"]]
             if not additions:
                 return {**report, "status": "no_changes"}
@@ -2691,8 +2695,8 @@ async def _owner_preflight_ad(action: str, p: dict) -> tuple[int, str]:
             raise auto_ads.PolicyError("Кампания/товар не активны.")
         base, wanted = p["base_minus"], p["norm_queries"]
         additions = set(wanted) - set(base)
-        if set(base) - set(wanted) or not additions or len(additions) > auto_ads.MAX_ADDITIONS:
-            raise auto_ads.PolicyError("Автономно только добавление до 10 минусов.")
+        if set(base) - set(wanted) or not additions or len(wanted) > auto_ads.MAX_MINUS:
+            raise auto_ads.PolicyError("Автономно только добавление в пределах ёмкости списка минусов.")
         fresh = await _read_minus_exact(cid, p["nm_id"])
         if set(fresh) != set(base):
             raise auto_ads.PolicyError("Список минусов изменился.")
@@ -2725,7 +2729,7 @@ async def get_owner_action_policy() -> dict:
     return {"enabled": ENABLE_OWNER_AUTONOMY, "allowed_actions": sorted(_OWNER_ACTIONS) if ENABLE_OWNER_AUTONOMY else [],
             "require_explicit_confirmation": ["price_change", "card_changes", "complaints", "feedback_1_3"],
             "finance": "read_only", "withdrawals": "unavailable", "supplies": "read_only",
-            "limits": {"ad_action_group_per_campaign_per_day": 1, "new_minus_per_target_per_day": 10}}
+            "limits": {"ad_action_group_per_campaign_per_day": 1, "new_minus_per_target_per_day": None, "max_minus_list": auto_ads.MAX_MINUS}}
 
 
 @mcp.tool()
