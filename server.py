@@ -1996,7 +1996,7 @@ async def get_autonomous_ad_policy() -> dict:
         return {"enabled": False, "reason": str(e)}
     return {"enabled": True,
             "targets": [{"campaign_id": c, "nm_id": n, "profile": p} for (c, n), p in targets.items()],
-            "max_new_minus_per_day": None, "max_minus_list": auto_ads.MAX_MINUS, "max_archived_per_run": auto_ads.MAX_ARCHIVED,
+            "max_new_minus_per_day": None, "max_minus_list": auto_ads.MAX_MINUS, "max_archived_per_run": None,
             "operations": ["ad_minus_cleanup"], "other_writes": "manual_confirmation"}
 
 
@@ -2054,7 +2054,7 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
     """Автономная ЧИСТКА С ЗАПИСЬЮ в WB при execute=true; execute=false только предпросмотр.
     Допустима исключительно для связки и профиля, заранее явно разрешённых владельцем в конфигурации VPS.
     Учитывает свежую трёхдневную статистику, исключает лишь очевидный мусор без корзин и заказов,
-    без числового дневного лимита новых минусов, в пределах ёмкости списка; максимум 3 архивных за запуск.
+    без числового дневного лимита новых минусов, в пределах ёмкости списка; архивные исключаются из списка только по точному полному ответу WB.
     Перед записью отвечает за соблюдение разрешений приложения: если клиент требует согласие, его необходимо получить.
     Не меняет ставки, состав, цены, карточки, бюджеты или финансы. Проверяет результат и ведёт журнал.
     """
@@ -2108,11 +2108,10 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
                         journal["archive_error_detail"] = e.detail[:65536]
                         journal["archive_error_detail_truncated"] = len(e.detail) > 65536
                         reported = auto_ads.archived_report(e.detail, before, additions)
-                        # Record the exact verified list even when the automatic
-                        # removal cap blocks repair; never widen the cap silently.
+                        # Only the exact existing phrases reported by WB qualify.
                         journal["archived_reported"] = reported
                         journal["first_error"] = error
-                        archived = auto_ads.archived_to_remove(e.detail, before, additions)
+                        archived = reported
                         fresh = await _read_minus_exact(campaign_id, nm_id)
                         if set(fresh) != set(before):
                             raise auto_ads.PolicyError("Список изменился после отказа WB; повтор запрещён.")
