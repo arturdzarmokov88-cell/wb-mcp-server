@@ -2017,12 +2017,19 @@ async def _record_auto_run(day: str, campaign_id: int, nm_id: int, state: str, d
 
 
 @mcp.tool()
-async def get_autonomous_ad_cleanup_log(limit: int = 20) -> dict:
-    """Читает постоянный журнал автономных попыток записи (без ключей доступа)."""
+async def get_autonomous_ad_cleanup_log(limit: int = 20, include_full: bool = False) -> dict:
+    """Читает постоянный журнал автономных попыток записи (без ключей доступа).
+    По умолчанию компактно: точные изменения, ошибки и архивные фразы;
+    include_full=true добавляет полные снимки списков для аудита."""
     rows = await adb_query("SELECT day, advert_id, nm_id, created, updated, state, details FROM autonomous_ad_runs ORDER BY created DESC LIMIT ?",
                            [max(1, min(limit, 100))])
     for r in rows:
         r["details"] = json.loads(r["details"])
+        if not include_full:
+            for field in ("base_minus", "wanted_minus"):
+                value = r["details"].pop(field, None)
+                if isinstance(value, list):
+                    r["details"][field + "_count"] = len(value)
     return {"runs": rows}
 
 
@@ -2069,9 +2076,13 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
             report = auto_ads.plan(rows, before, profile)
             report.update({"campaign_id": campaign_id, "nm_id": nm_id, "profile": profile,
                            "period": f"{start} — {day}", "execute": execute})
+            # Select the largest wasted exposure first; remaining phrases are
+            # re-evaluated from fresh stats on the next day, never blindly queued.
+            ranked = sorted(report["candidates"], key=lambda r: (-r["views"], -r["clicks"], r["phrase"]))
+            report["candidates"] = ranked[:auto_ads.MAX_ADDITIONS]
+            report["deferred_candidates"] = ranked[auto_ads.MAX_ADDITIONS:]
+            report["candidate_count_total"] = len(ranked)
             additions = [r["phrase"] for r in report["candidates"]]
-            if len(additions) > auto_ads.MAX_ADDITIONS:
-                return {**report, "status": "blocked", "error": "Слишком много новых минусов для автономной записи; требуется решение владельца."}
             if not additions:
                 return {**report, "status": "no_changes"}
             wanted = auto_ads.desired_minus(before, additions)
@@ -2090,6 +2101,13 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
                 error = str(e)
                 if e.status_code == 400 and isinstance(e.detail, str) and e.detail.startswith("cannot exclude archived presets:"):
                     try:
+                        journal["archive_error_detail"] = e.detail[:65536]
+                        journal["archive_error_detail_truncated"] = len(e.detail) > 65536
+                        reported = auto_ads.archived_report(e.detail, before, additions)
+                        # Record the exact verified list even when the automatic
+                        # removal cap blocks repair; never widen the cap silently.
+                        journal["archived_reported"] = reported
+                        journal["first_error"] = error
                         archived = auto_ads.archived_to_remove(e.detail, before, additions)
                         fresh = await _read_minus_exact(campaign_id, nm_id)
                         if set(fresh) != set(before):
@@ -2107,6 +2125,9 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
             result = await _minus_readback(campaign_id, nm_id, before, wanted)
             if error:
                 result["wb_error"] = error
+            if "archived_reported" in journal:
+                result["archived_reported"] = journal["archived_reported"]
+                result["archived_count"] = len(journal["archived_reported"])
             journal["result"] = result
             try:
                 await _record_auto_run(day, campaign_id, nm_id, result["status"], journal)
