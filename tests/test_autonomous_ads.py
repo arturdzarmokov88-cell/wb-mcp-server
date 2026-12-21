@@ -145,9 +145,14 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.current,['already','archive','синий подарочный набор'])
         self.assertEqual(len(self.writes),1)
         self.assertEqual((await s.get_autonomous_ad_cleanup_log())['runs'][0]['state'],'verified')
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'no_changes')
         self.rows.append(row('подарок мальчику'))
-        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
-        self.assertEqual(len(self.writes),1)
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'verified')
+        self.assertEqual(len(self.writes),2)
+        log=(await s.get_autonomous_ad_cleanup_log())['runs']
+        self.assertEqual([x['state'] for x in log],['verified','verified'])
+        self.assertEqual(log[0]['details']['result']['added'],['подарок мальчику'])
+        self.assertIsNone((await s.get_autonomous_ad_policy())['max_attempts_per_day'])
 
     async def test_archived_retry(self):
         s=self.server
@@ -207,12 +212,72 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.error=s.WBError('502',status_code=502)
         self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'unchanged')
         self.assertEqual(len(self.writes),1)
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual(len(self.writes),1)
 
     async def test_http_success_without_change_not_verified(self):
         s=self.server
         self.fail_write_without_change=True
         self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'unchanged')
         self.assertEqual(len(self.writes),1)
+        self.fail_write_without_change=False
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual(len(self.writes),1)
+
+    async def test_repeat_after_definite_400(self):
+        s=self.server
+        self.error=s.WBError('400',status_code=400)
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'unchanged')
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'verified')
+        self.assertEqual(len(self.writes),2)
+
+    async def test_legacy_graphite_archive_rejection_survives_upgrade(self):
+        s=self.server
+        day=s._today().isoformat()
+        details={'archive_error_detail':"cannot exclude archived presets: 'archive'",
+                 'archived_removed':[], 'result':{'status':'unchanged'}}
+        s._db_write("INSERT INTO autonomous_ad_runs VALUES (?,?,?,?,?,?,?)",
+                    [(day,1,2,s._now_iso(),s._now_iso(),'unchanged',json.dumps(details))])
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'verified')
+        self.assertEqual([r['state'] for r in (await s.get_autonomous_ad_cleanup_log())['runs']],['verified','unchanged'])
+
+    async def test_claim_concurrent_and_across_days(self):
+        s=self.server
+        day=s._today().isoformat()
+        claims=await asyncio.gather(*(asyncio.to_thread(s._claim_auto_run,day,1,2,{}) for _ in range(8)))
+        self.assertEqual(sum(claims),1)
+        self.assertFalse(s._claim_auto_run('2099-01-01',1,2,{}))
+        await s._record_auto_run(day,1,2,'unknown',{})
+        self.assertFalse(s._claim_auto_run('2099-01-01',1,2,{}))
+
+    async def test_archive_repair_502_blocks_future_writes(self):
+        s=self.server
+        original=s.wb_request
+        self.error=s.WBError('400',status_code=400,detail="cannot exclude archived presets: 'archive'")
+        async def fail_repair(*args, **kwargs):
+            if args[2]=='/adv/v0/normquery/set-minus' and len(self.writes)==1:
+                self.writes.append(kwargs['body'])
+                raise s.WBError('502',status_code=502)
+            return await original(*args, **kwargs)
+        s.wb_request=fail_repair
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'unchanged')
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual(len(self.writes),2)
+
+    async def test_stale_snapshot_after_claim_not_sent(self):
+        s=self.server
+        orig=s._claim_auto_run
+        def claim(*args):
+            res=orig(*args)
+            self.current.append('other-writer')
+            return res
+        s._claim_auto_run=claim
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual(self.writes,[])
+        self.assertEqual((await s.get_autonomous_ad_cleanup_log())['runs'][0]['state'],'not_sent')
+        s._claim_auto_run=orig
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'verified')
+        self.assertIn('other-writer',self.current)
 
     async def test_missing_or_changed_manual_snapshot(self):
         s=self.server
@@ -247,10 +312,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(out['added']),11)
         self.assertEqual(len(self.writes),1)
         self.rows.append(row('подарок новый'))
-        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'verified')
         self.rows=[row('подарок', orders=None)]
         self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'no_changes')
-        self.assertEqual(len(self.writes),1)
+        self.assertEqual(len(self.writes),2)
 
     async def test_capacity_still_enforced_without_daily_count_cap(self):
         s=self.server
