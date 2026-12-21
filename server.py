@@ -249,6 +249,11 @@ CREATE TABLE IF NOT EXISTS autonomous_ad_runs (
   created TEXT NOT NULL, updated TEXT NOT NULL, state TEXT NOT NULL, details TEXT NOT NULL,
   PRIMARY KEY (day, advert_id, nm_id)
 );
+CREATE TABLE IF NOT EXISTS autonomous_ad_run_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL, advert_id INTEGER NOT NULL, nm_id INTEGER NOT NULL,
+  created TEXT NOT NULL, updated TEXT NOT NULL, state TEXT NOT NULL, details TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS owner_action_runs (
   bucket TEXT NOT NULL, resource TEXT NOT NULL, code TEXT NOT NULL,
   action TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, details TEXT NOT NULL,
@@ -1996,24 +2001,57 @@ async def get_autonomous_ad_policy() -> dict:
         return {"enabled": False, "reason": str(e)}
     return {"enabled": True,
             "targets": [{"campaign_id": c, "nm_id": n, "profile": p} for (c, n), p in targets.items()],
-            "max_new_minus_per_day": None, "max_minus_list": auto_ads.MAX_MINUS, "max_archived_per_run": None,
+            "max_attempts_per_day": None, "max_new_minus_per_day": None, "max_minus_list": auto_ads.MAX_MINUS, "max_archived_per_run": None,
             "operations": ["ad_minus_cleanup"], "other_writes": "manual_confirmation"}
 
 
+def _safe_previous_auto_run(row: sqlite3.Row) -> bool:
+    if row["state"] in ("verified", "not_sent"):
+        return True
+    if row["state"] != "unchanged":
+        return False
+    details = json.loads(row["details"])
+    # Only a definitive rejection plus exact unchanged readback permits a new
+    # run. A 502, timeout, or 2xx without the expected change is ambiguous.
+    if "last_write_status_code" in details:
+        return details["last_write_status_code"] == 400
+    # V7 and earlier recorded an exact archive rejection but no status code.
+    # No repair intent means no second write could have been attempted.
+    return (isinstance(details.get("archive_error_detail"), str)
+            and details["archive_error_detail"].startswith("cannot exclude archived presets:")
+            and details.get("archived_removed") == [])
+
+
 def _claim_auto_run(day: str, campaign_id: int, nm_id: int, details: dict) -> bool:
-    """Reserve at most one write attempt per target/day, even after restart."""
+    """Atomically reserve a write, regardless of day; retain all previous attempts."""
     with _db_lock:
         conn = _db()
-        now = _now_iso()
-        cur = conn.execute("INSERT OR IGNORE INTO autonomous_ad_runs(day, advert_id, nm_id, created, updated, state, details) VALUES (?,?,?,?,?,?,?)",
-                           (day, campaign_id, nm_id, now, now, "planned", json.dumps(details, ensure_ascii=False)))
-        conn.commit()
-        return cur.rowcount == 1
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            prior = conn.execute(
+                "SELECT * FROM autonomous_ad_runs WHERE advert_id=? AND nm_id=? ORDER BY day DESC LIMIT 1",
+                (campaign_id, nm_id)).fetchone()
+            if prior is not None and not _safe_previous_auto_run(prior):
+                conn.rollback()
+                return False
+            now = datetime.now(MSK).isoformat(timespec="microseconds")
+            # Preserve the old schema for rollback compatibility. Archive the
+            # old same-day row and reserve its replacement in one transaction.
+            conn.execute("""INSERT INTO autonomous_ad_run_history(day, advert_id, nm_id, created, updated, state, details)
+                SELECT day, advert_id, nm_id, created, updated, state, details FROM autonomous_ad_runs
+                WHERE day=? AND advert_id=? AND nm_id=?""", (day, campaign_id, nm_id))
+            conn.execute("INSERT OR REPLACE INTO autonomous_ad_runs(day, advert_id, nm_id, created, updated, state, details) VALUES (?,?,?,?,?,?,?)",
+                         (day, campaign_id, nm_id, now, now, "planned", json.dumps(details, ensure_ascii=False)))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
 
 async def _record_auto_run(day: str, campaign_id: int, nm_id: int, state: str, details: dict) -> None:
     await adb_write("UPDATE autonomous_ad_runs SET updated=?, state=?, details=? WHERE day=? AND advert_id=? AND nm_id=?",
-                    [(_now_iso(), state, json.dumps(details, ensure_ascii=False), day, campaign_id, nm_id)])
+                    [(datetime.now(MSK).isoformat(timespec="microseconds"), state, json.dumps(details, ensure_ascii=False), day, campaign_id, nm_id)])
 
 
 @mcp.tool()
@@ -2021,7 +2059,7 @@ async def get_autonomous_ad_cleanup_log(limit: int = 20, include_full: bool = Fa
     """Читает постоянный журнал автономных попыток записи (без ключей доступа).
     По умолчанию компактно: точные изменения, ошибки и архивные фразы;
     include_full=true добавляет полные снимки списков для аудита."""
-    rows = await adb_query("SELECT day, advert_id, nm_id, created, updated, state, details FROM autonomous_ad_runs ORDER BY created DESC LIMIT ?",
+    rows = await adb_query("SELECT day, advert_id, nm_id, created, updated, state, details FROM autonomous_ad_runs UNION ALL SELECT day, advert_id, nm_id, created, updated, state, details FROM autonomous_ad_run_history ORDER BY created DESC LIMIT ?",
                            [max(1, min(limit, 100))])
     for r in rows:
         r["details"] = json.loads(r["details"])
@@ -2092,17 +2130,29 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
             wanted = auto_ads.desired_minus(before, additions)
             if not execute:
                 return {**report, "status": "preview", "minus_after_planned": len(wanted)}
-            # Refuse to write without an initially durable journal. Limit attempts
-            # across calls, not just within a single tool invocation.
+            # Refuse to write without a durable reservation. Only completed
+            # and unambiguous attempts allow a new run.
             journal = {"report": report, "base_minus": before, "wanted_minus": wanted, "archived_removed": []}
             if not await asyncio.to_thread(_claim_auto_run, day, campaign_id, nm_id, journal):
-                return {**report, "status": "blocked", "error": "Автономная попытка записи для этой связки сегодня уже была. Проверьте журнал."}
+                return {**report, "status": "blocked", "error": "Предыдущая автономная запись ещё выполняется или её результат неопределён. Проверьте журнал."}
+            # A different process may have completed a write after our initial
+            # read but before the reservation. Never send that stale list.
+            try:
+                fresh = await _read_minus_exact(campaign_id, nm_id)
+                if set(fresh) != set(before):
+                    raise auto_ads.PolicyError("Список изменился до отправки; нужен новый запуск.")
+            except Exception as e:
+                journal["result"] = {"status": "not_sent", "error": str(e)}
+                await _record_auto_run(day, campaign_id, nm_id, "not_sent", journal)
+                return {**report, "status": "blocked", "error": str(e)}
             error = None
+            journal["last_write_status_code"] = None
             archived: list[str] = []
             try:
                 await _send_minus(campaign_id, nm_id, wanted)
             except WBError as e:
                 error = str(e)
+                journal["last_write_status_code"] = e.status_code
                 if e.status_code == 400 and isinstance(e.detail, str) and e.detail.startswith("cannot exclude archived presets:"):
                     try:
                         journal["archive_error_detail"] = e.detail[:65536]
@@ -2118,10 +2168,13 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
                         wanted = auto_ads.desired_minus(before, additions, archived)
                         journal.update({"wanted_minus": wanted, "archived_removed": archived, "first_error": error})
                         # Commit repair intent before the only permitted retry.
+                        journal["last_write_status_code"] = None
                         await _record_auto_run(day, campaign_id, nm_id, "repair_planned", journal)
                         await _send_minus(campaign_id, nm_id, wanted)
                         error = None
                     except Exception as repair_error:
+                        if isinstance(repair_error, WBError) and journal["last_write_status_code"] is None:
+                            journal["last_write_status_code"] = repair_error.status_code
                         error = str(repair_error) if isinstance(repair_error, (WBError, auto_ads.PolicyError)) else type(repair_error).__name__
             except Exception as e:
                 error = type(e).__name__
@@ -2135,7 +2188,7 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
             try:
                 await _record_auto_run(day, campaign_id, nm_id, result["status"], journal)
             except Exception:
-                # The durable intent remains; subsequent writes today are blocked.
+                # The durable intent remains; subsequent writes are blocked.
                 result["journal_error"] = "Не удалось сохранить итог; требуется ручная сверка журнала."
             audit.info("AUTONOMOUS ad_minus campaign=%s nm=%s status=%s", campaign_id, nm_id, result["status"])
             return {**report, **result}
