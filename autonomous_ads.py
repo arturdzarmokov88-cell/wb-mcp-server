@@ -11,7 +11,6 @@ import re
 from typing import Any
 
 PROFILES = {"winter_boy_denim", "demi_boy_graphite"}
-MAX_ADDITIONS = 10
 MAX_ARCHIVED = 3
 MAX_MINUS = 1000
 
