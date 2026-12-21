@@ -166,6 +166,22 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out['status'],'unchanged')
         self.assertEqual(len(self.writes),1)
         self.assertEqual(self.current,['a','b','c','d','keep'])
+        self.assertEqual(out['archived_reported'],['a','b','c','d'])
+        self.assertEqual(out['archived_count'],4)
+        self.assertEqual((await s.get_autonomous_ad_cleanup_log())['runs'][0]['details']['archived_reported'],['a','b','c','d'])
+
+    async def test_archive_unknown_diagnostic_and_compact_log(self):
+        s=self.server
+        self.error=s.WBError('400',status_code=400,detail="cannot exclude archived presets: 'unknown'")
+        out=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(out['status'],'unchanged')
+        self.assertEqual(len(self.writes),1)
+        entry=(await s.get_autonomous_ad_cleanup_log())['runs'][0]['details']
+        self.assertEqual(entry['archive_error_detail'],"cannot exclude archived presets: 'unknown'")
+        self.assertNotIn('base_minus',entry)
+        self.assertEqual(entry['base_minus_count'],2)
+        full=(await s.get_autonomous_ad_cleanup_log(include_full=True))['runs'][0]['details']
+        self.assertEqual(full['base_minus'],['already','archive'])
 
     async def test_502_no_blind_retry(self):
         s=self.server
@@ -200,12 +216,21 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_maximum_additions_and_no_data(self):
         s=self.server
-        self.rows=[row('подарок номер '+str(i)) for i in range(11)]
-        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
+        self.rows=[row('подарок номер '+str(i), views=i+1) for i in range(11)]
+        preview=await s.autonomous_ad_minus_cleanup(1,2,False)
+        self.assertEqual(preview['status'],'preview')
+        self.assertEqual(len(preview['candidates']),10)
+        self.assertEqual(preview['deferred_candidates'][0]['phrase'],'подарок номер 0')
+        self.assertEqual(preview['candidate_count_total'],11)
         self.assertEqual(self.writes,[])
+        out=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(out['status'],'verified')
+        self.assertEqual(len(out['added']),10)
+        self.assertEqual(len(self.writes),1)
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'blocked')
         self.rows=[row('подарок', orders=None)]
         self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))['status'],'no_changes')
-        self.assertEqual(self.writes,[])
+        self.assertEqual(len(self.writes),1)
 
     async def test_owner_disabled_and_protected_price_not_consumed(self):
         s=self.server
