@@ -2008,6 +2008,22 @@ async def get_autonomous_ad_policy() -> dict:
 def _safe_previous_auto_run(row: sqlite3.Row) -> bool:
     if row["state"] in ("verified", "not_sent"):
         return True
+    # Owner writes store the exact readback in result, even when the
+    # outer state is uncertain. Only accept an explicit archive rejection.
+    if row["state"] == "uncertain":
+        try:
+            details = json.loads(row["details"])
+            result = details.get("result")
+            return bool(details.get("owner_code")
+                        and isinstance(result, dict)
+                        and result.get("status") == "unchanged"
+                        and result.get("added") == []
+                        and result.get("removed") == []
+                        and isinstance(result.get("wb_error"), str)
+                        and result["wb_error"].startswith(
+                            'Ошибка WB 400: {"detail":"cannot exclude archived presets:'))
+        except (ValueError, TypeError, AttributeError):
+            return False
     if row["state"] != "unchanged":
         return False
     details = json.loads(row["details"])
