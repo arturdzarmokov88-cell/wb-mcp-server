@@ -53,7 +53,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 ENABLE_FEEDBACK_WRITE = os.environ.get("ENABLE_FEEDBACK_WRITE", "false").lower() == "true"
 ENABLE_PRICE_WRITE = os.environ.get("ENABLE_PRICE_WRITE", "false").lower() == "true"
 ENABLE_ADS_WRITE = os.environ.get("ENABLE_ADS_WRITE", "false").lower() == "true"
-# Owner-provisioned policy; no remote tool can change it. Off by default.
+# Owner-provisioned switches. Rules are versioned separately in SQLite.
 ENABLE_OWNER_AUTONOMY = os.environ.get("ENABLE_OWNER_AUTONOMY", "false").lower() == "true"
 ENABLE_AUTONOMOUS_AD_MINUS = os.environ.get("ENABLE_AUTONOMOUS_AD_MINUS", "false").lower() == "true"
 AUTONOMOUS_ADS_TARGETS = os.environ.get("WB_AUTONOMOUS_ADS_TARGETS", "[]")
@@ -217,7 +217,7 @@ def _summarize_by_article(rows: list[dict], amount_field: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 # История по дням (SQLite): реклама, остатки, воронка
 # ---------------------------------------------------------------------------
-# WB отдаёт рекламную статистику с лимитом ~1 запрос в минуту, воронку только за
+# WB отдаёт рекламную статистику с лимитом 3 запроса в минуту, воронку только за
 # последние 7 дней, а остатки только на текущий момент. Поэтому сервер сам
 # регулярно забирает данные и складывает их в базу: любой день потом читается
 # мгновенно и без лимитов.
@@ -243,6 +243,10 @@ CREATE TABLE IF NOT EXISTS funnel_daily (
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS cost_price (
   nm_id INTEGER PRIMARY KEY, vendor_code TEXT, cost_rub REAL NOT NULL, updated TEXT
+);
+CREATE TABLE IF NOT EXISTS ad_rule_versions (
+  advert_id INTEGER NOT NULL, nm_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+  config TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY(advert_id, nm_id, revision)
 );
 CREATE TABLE IF NOT EXISTS autonomous_ad_runs (
   day TEXT NOT NULL, advert_id INTEGER NOT NULL, nm_id INTEGER NOT NULL,
@@ -352,6 +356,50 @@ async def _wb_retry(*args: Any, tries: int = 4, **kwargs: Any) -> Any:
 _AD_FIELDS = ("views", "clicks", "sum", "atbs", "orders", "shks", "sum_price")
 
 
+_stats_lock = asyncio.Lock()
+_stats_next = 0.0
+
+
+async def _fullstats(ids: list[int], start: str, end: str) -> dict:
+    """V4: one product can have multiple placements and conversion types."""
+    global _stats_next
+    totals = {}
+    ids = list(dict.fromkeys(ids))
+    for offset in range(0, len(ids), 50):
+        chunk = ids[offset:offset + 50]
+        async with _stats_lock:
+            await asyncio.sleep(max(0, _stats_next - time.monotonic()))
+            try:
+                data = await _wb_retry("advert", "GET", "/api/advert/v4/fullstats",
+                    params={"advertIds": ",".join(map(str, chunk)), "beginDate": start, "endDate": end})
+            finally:
+                _stats_next = time.monotonic() + 20
+        if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+            raise WBError("WB V4 не вернул строки статистики.")
+        for r in data["rows"]:
+            if (not isinstance(r, dict) or type(r.get("advertId")) is not int or r["advertId"] not in chunk
+                    or type(r.get("nmId")) is not int or not isinstance(r.get("date"), str)
+                    or not start <= r["date"] <= end or r.get("currency") != "RUB"
+                    or r.get("conversionType") not in ("direct", "associated", "multicard")):
+                raise WBError("Неожиданная строка статистики WB V4.")
+            key = (r["date"], r["advertId"], r["nmId"])
+            bucket = totals.setdefault(key, dict.fromkeys(_AD_FIELDS, 0))
+            for field in _AD_FIELDS:
+                if field in ("views", "clicks", "sum") and r["conversionType"] != "direct":
+                    continue
+                value = r.get("sumPrice" if field == "sum_price" else field)
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise WBError(f"WB V4 не вернул показатель {field}.")
+                bucket[field] += value
+    return totals
+
+
+async def _product_names() -> dict:
+    rows = await adb_query("""SELECT nm_id, max(title) AS name FROM funnel_daily WHERE title IS NOT NULL GROUP BY nm_id
+        UNION ALL SELECT nm_id, max(name) FROM ad_daily WHERE name IS NOT NULL GROUP BY nm_id""")
+    return {r["nm_id"]: r["name"] for r in rows}
+
+
 async def sync_ads(days_back: int) -> dict:
     """Рекламная статистика по дням, кампаниям и артикулам за последние days_back дней."""
     days_back = max(1, min(days_back, 30))
@@ -365,28 +413,9 @@ async def sync_ads(days_back: int) -> dict:
     await adb_write("INSERT OR REPLACE INTO ad_campaigns(advert_id, name) VALUES (?, ?)",
                     [(i, names[i]) for i in ids])
 
-    agg: dict[tuple, list] = {}
-    for n, start in enumerate(range(0, len(ids), 50)):
-        if n:
-            await asyncio.sleep(62)  # лимит fullstats: 1 запрос в минуту
-        part = await _wb_retry(
-            "advert", "GET", "/adv/v3/fullstats",
-            params={"ids": ",".join(str(x) for x in ids[start:start + 50]),
-                    "beginDate": d1.isoformat(), "endDate": d2.isoformat()},
-        )
-        for c in part or []:
-            advert_id = c.get("advertId")
-            for day in c.get("days") or []:
-                day_s = str(day.get("date") or "")[:10]
-                if not day_s:
-                    continue
-                for app in day.get("apps") or []:
-                    for nm in app.get("nms") or []:
-                        key = (day_s, advert_id, nm.get("nmId"))
-                        row = agg.setdefault(key, [nm.get("name")] + [0.0] * len(_AD_FIELDS))
-                        for j, field in enumerate(_AD_FIELDS, start=1):
-                            row[j] += _f(nm.get(field))
-    rows = [(k[0], k[1], k[2], v[0], *v[1:]) for k, v in agg.items()]
+    stats = await _fullstats(ids, d1.isoformat(), d2.isoformat())
+    titles = await _product_names()
+    rows = [(*key, titles.get(key[2]), *(v[k] for k in _AD_FIELDS)) for key, v in stats.items()]
     await adb_write(
         "INSERT OR REPLACE INTO ad_daily(day, advert_id, nm_id, name, views, clicks, spend, atbs, orders, shks, sum_price) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
@@ -865,13 +894,65 @@ AD_STATUSES = {-1: "удалена", 4: "готова к запуску", 7: "з
 
 
 async def _get_adverts(ids: list[int] | None = None, statuses: str | None = None) -> list[dict]:
-    params: dict = {}
-    if ids:
-        params["ids"] = ",".join(str(i) for i in ids[:50])
-    if statuses:
-        params["statuses"] = statuses
-    data = await wb_request("advert", "GET", "/api/advert/v2/adverts", params=params)
-    return (data or {}).get("adverts") or []
+    if ids is not None and statuses:
+        raise WBError("advertIds и statuses передаются отдельно.")
+    result, seen = [], set()
+    ids = list(dict.fromkeys(ids)) if ids is not None else None
+    for start in range(0, len(ids) if ids is not None else 1, 50):
+        chunk = ids[start:start + 50] if ids is not None else None
+        params = {"advertIds": ",".join(map(str, chunk))} if chunk else {"limit": 50}
+        if statuses:
+            params["statuses"] = statuses
+        cursors = set()
+        while True:
+            data = await _wb_retry("advert", "GET", "/api/advert/v3/adverts", params=dict(params))
+            if not isinstance(data, dict) or not isinstance(data.get("adverts"), list):
+                raise WBError("WB V3 не вернул список кампаний.")
+            for raw in data["adverts"]:
+                ad = _normalize_advert(raw)
+                if ad["id"] in seen or (chunk and ad["id"] not in chunk):
+                    raise WBError("Неоднозначный ID кампании WB V3.")
+                seen.add(ad["id"])
+                result.append(ad)
+            cursor = data.get("next")
+            if not cursor:
+                break
+            if chunk or not isinstance(cursor, str) or cursor in cursors:
+                raise WBError("Некорректная пагинация WB V3.")
+            cursors.add(cursor)
+            params["next"] = cursor
+    return result
+
+
+def _normalize_advert(a: dict) -> dict:
+    try:
+        settings = a["settings"]
+        placements = settings["placements"]
+        if (type(a["advertId"]) is not int or type(a["status"]) is not int
+                or not isinstance(a["nms"], list) or not isinstance(placements, list)
+                or set(placements) not in ({"combined"}, {"search"}, {"recommendations"}, {"search", "recommendations"})):
+            raise ValueError
+        unified = placements == ["combined"]
+        items, seen = [], set()
+        for nm in a["nms"]:
+            if type(nm["nmId"]) is not int or nm["nmId"] in seen:
+                raise ValueError
+            seen.add(nm["nmId"])
+            bids = {}
+            for bid in nm.get("bids") or []:
+                k, value = bid["type"], bid["value"]
+                if k not in placements or k in bids or type(value) is not int or value < 0:
+                    raise ValueError
+                bids[k] = value
+            if "combined" in bids:
+                bids = dict.fromkeys(("search", "recommendations"), bids["combined"])
+            items.append({"nm_id": nm["nmId"], "subject": nm.get("subject"), "bids_kopecks": bids})
+        return {"id": a["advertId"], "status": a["status"], "timestamps": a.get("timestamps"),
+                "bid_type": "unified" if unified else "manual", "nm_settings": items,
+                "settings": {"name": settings.get("name"), "payment_type": settings["paymentType"],
+                             "placements": {k: unified or k in placements for k in ("search", "recommendations")}}}
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise WBError("Неполные или неоднозначные параметры кампании WB V3.") from exc
 
 
 def _ad_brief(a: dict) -> dict:
@@ -900,7 +981,7 @@ def _ad_brief(a: dict) -> dict:
 @mcp.tool()
 async def get_ad_campaigns(statuses: str = "4,9,11") -> dict:
     """Рекламные кампании: название, статус, тип оплаты и ставки по товарам.
-    statuses через запятую: 4 готова к запуску, 7 завершена, 8 отменена, 9 активна, 11 пауза."""
+    statuses через запятую: 4 готова к запуску, 7 завершена, 9 активна, 11 пауза."""
     adverts = await _get_adverts(statuses=statuses)
     return {"campaigns": [_ad_brief(a) for a in adverts]}
 
@@ -1040,63 +1121,24 @@ async def get_ad_stats(date_from: str, date_to: str, campaign_ids: list[int] | N
     if not ids:
         return {"campaigns": [], "note": "Нет активных или приостановленных кампаний."}
 
-    stats: list[dict] = []
-    for i in range(0, len(ids), 50):
-        chunk = ids[i:i + 50]
-        part = await wb_request(
-            "advert", "GET", "/adv/v3/fullstats",
-            params={"ids": ",".join(str(x) for x in chunk), "beginDate": date_from, "endDate": date_to},
-            cache=True, cache_ttl=300,
-        )
-        stats.extend(part or [])
-
-    out = []
+    stats = await _fullstats(ids, date_from, date_to)
+    titles = await _product_names()
+    campaigns = defaultdict(lambda: defaultdict(float))
+    products = defaultdict(lambda: defaultdict(float))
     total = defaultdict(float)
-    for c in stats:
-        by_nm: dict[Any, dict] = defaultdict(lambda: defaultdict(float))
-        nm_names: dict[Any, str] = {}
-        for day in c.get("days") or []:
-            for app in day.get("apps") or []:
-                for nm in app.get("nms") or []:
-                    agg = by_nm[nm.get("nmId")]
-                    nm_names[nm.get("nmId")] = nm.get("name")
-                    for k in ("views", "clicks", "sum", "atbs", "orders", "shks", "sum_price"):
-                        agg[k] += _f(nm.get(k))
-        items = []
-        for nm_id, agg in by_nm.items():
-            views, clicks = agg["views"], agg["clicks"]
-            items.append({
-                "nm_id": nm_id, "name": nm_names.get(nm_id),
-                **_ad_metrics({
-                    "views": int(views), "clicks": int(clicks),
-                    "ctr": round(clicks / views * 100, 2) if views else 0,
-                    "cpc": round(agg["sum"] / clicks, 2) if clicks else 0,
-                    "sum": agg["sum"], "atbs": int(agg["atbs"]), "orders": int(agg["orders"]),
-                    "shks": int(agg["shks"]), "sum_price": agg["sum_price"],
-                    "cr": round(agg["orders"] / clicks * 100, 2) if clicks else 0,
-                }),
-            })
-        for k in ("views", "clicks", "sum", "atbs", "orders", "shks", "sum_price"):
-            total[k] += _f(c.get(k))
-        out.append({
-            "campaign_id": c.get("advertId"),
-            "name": names.get(c.get("advertId")),
-            **_ad_metrics(c),
-            "items": sorted(items, key=lambda x: x["spend_rub"], reverse=True),
-        })
-    clicks, views = total["clicks"], total["views"]
-    return {
-        "period": f"{date_from} — {date_to}",
-        "total": _ad_metrics({
-            "views": int(views), "clicks": int(clicks),
-            "ctr": round(clicks / views * 100, 2) if views else 0,
-            "cpc": round(total["sum"] / clicks, 2) if clicks else 0,
-            "sum": total["sum"], "atbs": int(total["atbs"]), "orders": int(total["orders"]),
-            "shks": int(total["shks"]), "sum_price": total["sum_price"],
-            "cr": round(total["orders"] / clicks * 100, 2) if clicks else 0,
-        }),
-        "campaigns": sorted(out, key=lambda x: x["spend_rub"], reverse=True),
-    }
+    for (_, cid, nm), values in stats.items():
+        for k, value in values.items():
+            field = "spend" if k == "sum" else k
+            for bucket in (products[cid, nm], campaigns[cid], total):
+                bucket[field] += value
+    out = []
+    for cid, agg in campaigns.items():
+        items = [{"nm_id": nm, "name": titles.get(nm), **_row_metrics(v)}
+                 for (c, nm), v in products.items() if c == cid]
+        out.append({"campaign_id": cid, "name": names.get(cid), **_row_metrics(agg),
+                    "items": sorted(items, key=lambda x: x["spend_rub"], reverse=True)})
+    return {"period": f"{date_from} — {date_to}", "total": _row_metrics(total),
+            "campaigns": sorted(out, key=lambda x: x["spend_rub"], reverse=True)}
 
 
 @mcp.tool()
@@ -1130,7 +1172,7 @@ async def get_ad_search_queries(campaign_id: int, date_from: str, date_to: str,
             "top_phrases": [
                 {k: p.get(k) for k in ("norm_query", "views", "clicks", "ctr", "cpc", "cpm",
                                        "atbs", "orders", "avg_pos")}
-                for p in phrases[:max(1, min(top, 200))]
+                for p in phrases[:max(1, top)]
             ],
             "minus_phrases": minus_by_nm.get(s.get("nm_id"), []),
         })
@@ -1926,7 +1968,7 @@ _ad_minus_write_lock = asyncio.Lock()
 
 
 async def _read_minus_exact(campaign_id: int, nm_id: int) -> list[str]:
-    data = await wb_request("advert", "POST", "/adv/v0/normquery/get-minus",
+    data = await _wb_retry("advert", "POST", "/adv/v0/normquery/get-minus",
                             body={"items": [{"advert_id": campaign_id, "nm_id": nm_id}]})
     items = (data or {}).get("items") if isinstance(data, dict) else None
     if not isinstance(items, list):
@@ -1986,23 +2028,133 @@ async def _apply_confirmed_minus(payload: dict) -> dict:
         return result
 
 
-def _autonomous_targets() -> dict[tuple[int, int], str]:
+def _configs() -> dict:
+    initial = auto_ads.parse_targets(AUTONOMOUS_ADS_TARGETS) if AUTONOMOUS_ADS_TARGETS.strip() != "[]" else {}
+    configs = {pair: {"profile": profile, "enabled": True, "revision": 0,
+                      "rules": auto_ads.validate_rules(profile, {})} for pair, profile in initial.items()}
+    for row in _db_query("""SELECT advert_id,nm_id,config,created FROM ad_rule_versions
+            JOIN (SELECT advert_id,nm_id,max(revision) AS revision FROM ad_rule_versions
+                  GROUP BY advert_id,nm_id) USING(advert_id,nm_id,revision)"""):
+        cfg = json.loads(row["config"])
+        cfg["updated_at"] = row["created"]
+        cfg["rules"] = auto_ads.validate_rules(cfg["profile"], cfg["rules"])
+        configs[row["advert_id"], row["nm_id"]] = cfg
+    return configs
+
+
+def _check_cleanup_enabled():
     if not (ENABLE_AUTONOMOUS_AD_MINUS and ENABLE_ADS_WRITE):
         raise auto_ads.PolicyError("Автономная чистка выключена владельцем на сервере.")
-    return auto_ads.parse_targets(AUTONOMOUS_ADS_TARGETS)
 
 
 @mcp.tool()
 async def get_autonomous_ad_policy() -> dict:
-    """Читает параметры автономной чистки. Не меняет права, настройки или данные WB."""
+    """Читает все включённые связки, их правила и версии. Не меняет данные."""
     try:
-        targets = _autonomous_targets()
+        _check_cleanup_enabled()
+        configs = await asyncio.to_thread(_configs)
     except auto_ads.PolicyError as e:
         return {"enabled": False, "reason": str(e)}
-    return {"enabled": True,
-            "targets": [{"campaign_id": c, "nm_id": n, "profile": p} for (c, n), p in targets.items()],
-            "max_attempts_per_day": None, "max_new_minus_per_day": None, "max_minus_list": auto_ads.MAX_MINUS, "max_archived_per_run": None,
+    return {"enabled": True, "policy_version": 9,
+            "targets": [{"campaign_id": c, "nm_id": n, **cfg} for (c, n), cfg in configs.items() if cfg["enabled"]],
+            "disabled_targets": [{"campaign_id": c, "nm_id": n, **cfg} for (c, n), cfg in configs.items() if not cfg["enabled"]],
+            "categories": {k: sorted(v) for k, v in auto_ads.CATEGORIES.items()},
+            "max_attempts_per_day": None, "max_new_minus_per_day": None,
+            "max_minus_list": auto_ads.MAX_MINUS, "max_archived_per_run": None,
             "operations": ["ad_minus_cleanup"], "other_writes": "manual_confirmation"}
+
+
+@mcp.tool()
+async def get_ad_cleanup_rule_history(campaign_id: int, nm_id: int) -> dict:
+    """Версии правил выбранной связки, включая начальное состояние после первой правки."""
+    rows = await adb_query("""SELECT config, created FROM ad_rule_versions
+        WHERE advert_id=? AND nm_id=? ORDER BY revision DESC""", (campaign_id, nm_id))
+    return {"current": (await asyncio.to_thread(_configs)).get((campaign_id, nm_id)),
+            "versions": [{**json.loads(r["config"]), "created": r["created"]} for r in rows]}
+
+
+async def _check_rule_target(cid, nm):
+    ads = await _get_adverts(ids=[cid])
+    if len(ads) != 1 or ads[0]["status"] not in (4, 9, 11) or not any(
+            x["nm_id"] == nm for x in ads[0]["nm_settings"]):
+        raise auto_ads.PolicyError("WB не подтвердил кампанию и товар.")
+    return ads[0]["settings"]["name"]
+
+
+@mcp.tool()
+async def prepare_ad_cleanup_rules(campaign_id: int, nm_id: int, profile: str | None = None,
+        disabled: list[str] | None = None, keep: list[str] | None = None,
+        exclude: list[str] | None = None, enabled: bool | None = None,
+        restore_revision: int | None = None) -> dict:
+    """Только по команде владельца. Предпросмотр подключения/изменения/отключения ночной чистки.
+    Профили winter_boy_denim, demi_boy_graphite, custom. Для custom явно выбери отключённые
+    категории disabled из get_autonomous_ad_policy. keep и exclude — точные фразы.
+    Каждый переданный список заменяет прежний, [] очищает. Пропущенные сохраняются.
+    Для отката передай только restore_revision. После согласия владельца применить через apply_change.
+    Изменяет только локальные настройки будущих чисток, не список минусов WB."""
+    try:
+        _check_cleanup_enabled()
+        old = (await asyncio.to_thread(_configs)).get((campaign_id, nm_id))
+        if restore_revision is not None:
+            if any(x is not None for x in (profile, disabled, keep, exclude, enabled)):
+                raise auto_ads.PolicyError("Не смешивайте откат с изменениями.")
+            history = await get_ad_cleanup_rule_history(campaign_id, nm_id)
+            source = next((v for v in history["versions"] if v["revision"] == restore_revision), None)
+            if source is None:
+                raise auto_ads.PolicyError("Версия не найдена.")
+            profile, enabled, rules = source["profile"], source["enabled"], source["rules"]
+        else:
+            profile = profile if profile is not None else (old or {}).get("profile")
+            if profile not in auto_ads.PROFILES:
+                raise auto_ads.PolicyError("Выберите профиль из get_autonomous_ad_policy.")
+            if (not old or profile != old["profile"]) and profile == "custom" and disabled is None:
+                raise auto_ads.PolicyError("Укажите disabled для нового профиля custom.")
+            rules = dict(old["rules"]) if old else {}
+            for key, value in (("disabled", disabled), ("keep", keep), ("exclude", exclude)):
+                if value is not None:
+                    rules[key] = value
+            enabled = (old or {}).get("enabled", True) if enabled is None else enabled
+        rules = auto_ads.validate_rules(profile, rules)
+        new = {"profile": profile, "enabled": enabled, "rules": rules,
+               "revision": (old or {}).get("revision", 0) + 1}
+        payload = {"campaign_id": campaign_id, "nm_id": nm_id, "before": old, "after": new}
+        preview = {**payload, "active_categories": sorted(auto_ads.CATEGORIES[profile] - set(rules["disabled"]))}
+        if enabled:
+            preview["campaign_name"] = await _check_rule_target(campaign_id, nm_id)
+            today = _today()
+            rows = await _read_autonomous_stats(campaign_id, nm_id, (today-timedelta(days=2)).isoformat(), today.isoformat())
+            base = await _read_minus_exact(campaign_id, nm_id)
+            preview["dry_run"] = auto_ads.plan(rows, base, profile, rules)
+        return await _new_confirmation("ad_cleanup_rules", payload, preview)
+    except (WBError, auto_ads.PolicyError) as e:
+        return {"error": str(e)}
+
+
+def _save_rules(cid, nm, old, new):
+    with _db_lock:
+        conn = _db()
+        with conn:
+            if new["revision"] == 1:
+                initial = old or {**new, "revision": 0, "enabled": False}
+                conn.execute("INSERT INTO ad_rule_versions VALUES(?,?,?,?,?)",
+                             (cid, nm, 0, json.dumps(initial, ensure_ascii=False), _now_iso()))
+            conn.execute("INSERT INTO ad_rule_versions VALUES(?,?,?,?,?)",
+                         (cid, nm, new["revision"], json.dumps(new, ensure_ascii=False), _now_iso()))
+
+
+async def _apply_rules(p):
+    cid, nm, new = p["campaign_id"], p["nm_id"], p["after"]
+    try:
+        async with _OWNER_LOCK, _ad_minus_write_lock:
+            _check_cleanup_enabled()
+            if (await asyncio.to_thread(_configs)).get((cid, nm)) != p["before"]:
+                return {"error": "После предпросмотра правила изменились."}
+            if new["enabled"]:
+                await _check_rule_target(cid, nm)
+            await asyncio.to_thread(_save_rules, cid, nm, p["before"], new)
+            return {"status": "выполнено", "campaign_id": cid, "nm_id": nm, **new}
+    except (auto_ads.PolicyError, WBError, sqlite3.IntegrityError) as e:
+        return {"error": str(e)}
 
 
 def _safe_previous_auto_run(row: sqlite3.Row) -> bool:
@@ -2089,8 +2241,8 @@ async def get_autonomous_ad_cleanup_log(limit: int = 20, include_full: bool = Fa
 
 async def _read_autonomous_stats(campaign_id: int, nm_id: int, date_from: str, date_to: str) -> list[dict]:
     # Deliberately use the complete, uncached raw result. The public reporting
-    # tool limits top_phrases to 200 even if asked for more.
-    raw = await wb_request("advert", "POST", "/adv/v0/normquery/stats",
+    # tool may return only the top phrases.
+    raw = await _wb_retry("advert", "POST", "/adv/v0/normquery/stats",
                            body={"from": date_from, "to": date_to,
                                  "items": [{"advert_id": campaign_id, "nm_id": nm_id}]})
     stats = (raw or {}).get("stats") if isinstance(raw, dict) else None
@@ -2103,31 +2255,107 @@ async def _read_autonomous_stats(campaign_id: int, nm_id: int, date_from: str, d
     return matched[0]["stats"]
 
 
+async def _write_minus_journal(day, cid, nm, journal, *, repair=True):
+    """Caller holds the minus lock and a persistent reservation. Only a
+    structured, definitive rejection can shrink the next request."""
+    before, wanted = journal["base_minus"], journal["wanted_minus"]
+    base = set(before)
+    archived, skipped = [], []
+    error = None
+    try:
+        if set(await _read_minus_exact(cid, nm)) != base:
+            raise auto_ads.PolicyError("Список изменился до отправки.")
+    except Exception as e:
+        journal["result"] = {"status": "not_sent", "error": str(e)}
+        await _record_auto_run(day, cid, nm, "not_sent", journal)
+        return {"status": "blocked", "error": str(e)}
+    while True:
+        journal["last_write_status_code"] = None
+        try:
+            await _send_minus(cid, nm, wanted)
+            error = None
+            break
+        except WBError as e:
+            error = str(e)
+            journal["last_write_status_code"] = e.status_code
+            if (not repair or e.status_code != 400 or not isinstance(e.detail, str)
+                    or not e.detail.startswith("cannot exclude archived presets:")):
+                break
+            journal["archive_error_detail"] = e.detail
+            journal.setdefault("first_error", error)
+            try:
+                # Match only this exact request. A repeated/unknown phrase,
+                # malformed detail or concurrent edit stops the loop.
+                batch = auto_ads.archived_in_request(e.detail, wanted)
+                journal.setdefault("archived_reported", []).extend(batch)
+                archived.extend(q for q in batch if q in base)
+                skipped.extend(q for q in batch if q not in base)
+                rejected = set(batch)
+                remaining = [q for q in wanted if q not in rejected]
+                if not set(remaining) - base:
+                    error = "Все новые фразы уже в архиве WB. Исходные минусы сохранены."
+                    break
+                await asyncio.sleep(0.2)  # WB set-minus interval between corrected requests
+                if set(await _read_minus_exact(cid, nm)) != base:
+                    raise auto_ads.PolicyError("Список изменился после отказа WB.")
+                journal.update(wanted_minus=remaining, archived_excluded=archived,
+                               archived_skipped=skipped, last_write_status_code=None)
+                await _record_auto_run(day, cid, nm, "repair_planned", journal)
+                wanted = remaining
+            except Exception as exc:
+                error = str(exc) if isinstance(exc, (WBError, auto_ads.PolicyError)) else type(exc).__name__
+                break
+        except Exception as e:
+            error = type(e).__name__
+            break
+    result = await _minus_readback(cid, nm, before, wanted)
+    if error:
+        result["wb_error"] = error
+    if "archived_reported" in journal:
+        journal["archived_removed"] = sorted(set(archived) & set(result.get("removed", [])))
+        result.update(archived_reported=journal["archived_reported"],
+                      archived_count=len(journal["archived_reported"]),
+                      archived_removed=journal["archived_removed"], archived_skipped=skipped)
+    journal["result"] = result
+    try:
+        await _record_auto_run(day, cid, nm, result["status"], journal)
+    except Exception:
+        result["journal_error"] = "Итог не сохранён. Проверьте журнал."
+    audit.info("AUTONOMOUS ad_minus campaign=%s nm=%s status=%s", cid, nm, result["status"])
+    return result
+
+
 @mcp.tool()
-async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: bool = False) -> dict:
+async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: bool = False,
+                                      expected_revision: int | None = None) -> dict:
     """Автономная ЧИСТКА С ЗАПИСЬЮ в WB при execute=true; execute=false только предпросмотр.
-    Допустима исключительно для связки и профиля, заранее явно разрешённых владельцем в конфигурации VPS.
+    Допустима исключительно для связки и профиля, заранее явно разрешённых владельцем в настройках чистки.
+    Для записи передай expected_revision из rules_revision предпросмотра.
     Учитывает свежую трёхдневную статистику, исключает лишь очевидный мусор без корзин и заказов,
     без числового дневного лимита новых минусов, в пределах ёмкости списка; архивные исключаются из списка только по точному полному ответу WB.
     Перед записью отвечает за соблюдение разрешений приложения: если клиент требует согласие, его необходимо получить.
     Не меняет ставки, состав, цены, карточки, бюджеты или финансы. Проверяет результат и ведёт журнал.
     """
     try:
-        targets = _autonomous_targets()
-        profile = targets.get((campaign_id, nm_id))
-        if profile is None:
-            raise auto_ads.PolicyError("Связка не разрешена владельцем для автономной чистки.")
+        _check_cleanup_enabled()
         end = _today()
         start = (end - timedelta(days=2)).isoformat()
         day = end.isoformat()
         async with _ad_minus_write_lock:
+            cfg = (await asyncio.to_thread(_configs)).get((campaign_id, nm_id))
+            if not cfg or not cfg["enabled"]:
+                raise auto_ads.PolicyError("Связка не разрешена владельцем для автономной чистки.")
+            if expected_revision is not None and cfg["revision"] != expected_revision:
+                raise auto_ads.PolicyError("Версия правил изменилась после предпросмотра.")
+            profile = cfg["profile"]
             adverts = await _get_adverts(ids=[campaign_id])
             advert = next((a for a in adverts if a.get("id") == campaign_id), None)
             if not advert or advert.get("status") != 9 or not any(n.get("nm_id") == nm_id for n in advert.get("nm_settings") or []):
                 raise auto_ads.PolicyError("Активная кампания с указанным товаром не подтверждена.")
             rows = await _read_autonomous_stats(campaign_id, nm_id, start, day)
             before = await _read_minus_exact(campaign_id, nm_id)
-            report = auto_ads.plan(rows, before, profile)
+            report = auto_ads.plan(rows, before, profile, cfg["rules"])
+            report["rules_revision"] = cfg["revision"]
             report.update({"campaign_id": campaign_id, "nm_id": nm_id, "profile": profile,
                            "period": f"{start} — {day}", "execute": execute})
             # Include every safe candidate subject only to the total list capacity.
@@ -2151,62 +2379,7 @@ async def autonomous_ad_minus_cleanup(campaign_id: int, nm_id: int, execute: boo
             journal = {"report": report, "base_minus": before, "wanted_minus": wanted, "archived_removed": []}
             if not await asyncio.to_thread(_claim_auto_run, day, campaign_id, nm_id, journal):
                 return {**report, "status": "blocked", "error": "Предыдущая автономная запись ещё выполняется или её результат неопределён. Проверьте журнал."}
-            # A different process may have completed a write after our initial
-            # read but before the reservation. Never send that stale list.
-            try:
-                fresh = await _read_minus_exact(campaign_id, nm_id)
-                if set(fresh) != set(before):
-                    raise auto_ads.PolicyError("Список изменился до отправки; нужен новый запуск.")
-            except Exception as e:
-                journal["result"] = {"status": "not_sent", "error": str(e)}
-                await _record_auto_run(day, campaign_id, nm_id, "not_sent", journal)
-                return {**report, "status": "blocked", "error": str(e)}
-            error = None
-            journal["last_write_status_code"] = None
-            archived: list[str] = []
-            try:
-                await _send_minus(campaign_id, nm_id, wanted)
-            except WBError as e:
-                error = str(e)
-                journal["last_write_status_code"] = e.status_code
-                if e.status_code == 400 and isinstance(e.detail, str) and e.detail.startswith("cannot exclude archived presets:"):
-                    try:
-                        journal["archive_error_detail"] = e.detail[:65536]
-                        journal["archive_error_detail_truncated"] = len(e.detail) > 65536
-                        reported = auto_ads.archived_report(e.detail, before, additions)
-                        # Only the exact existing phrases reported by WB qualify.
-                        journal["archived_reported"] = reported
-                        journal["first_error"] = error
-                        archived = reported
-                        fresh = await _read_minus_exact(campaign_id, nm_id)
-                        if set(fresh) != set(before):
-                            raise auto_ads.PolicyError("Список изменился после отказа WB; повтор запрещён.")
-                        wanted = auto_ads.desired_minus(before, additions, archived)
-                        journal.update({"wanted_minus": wanted, "archived_removed": archived, "first_error": error})
-                        # Commit repair intent before the only permitted retry.
-                        journal["last_write_status_code"] = None
-                        await _record_auto_run(day, campaign_id, nm_id, "repair_planned", journal)
-                        await _send_minus(campaign_id, nm_id, wanted)
-                        error = None
-                    except Exception as repair_error:
-                        if isinstance(repair_error, WBError) and journal["last_write_status_code"] is None:
-                            journal["last_write_status_code"] = repair_error.status_code
-                        error = str(repair_error) if isinstance(repair_error, (WBError, auto_ads.PolicyError)) else type(repair_error).__name__
-            except Exception as e:
-                error = type(e).__name__
-            result = await _minus_readback(campaign_id, nm_id, before, wanted)
-            if error:
-                result["wb_error"] = error
-            if "archived_reported" in journal:
-                result["archived_reported"] = journal["archived_reported"]
-                result["archived_count"] = len(journal["archived_reported"])
-            journal["result"] = result
-            try:
-                await _record_auto_run(day, campaign_id, nm_id, result["status"], journal)
-            except Exception:
-                # The durable intent remains; subsequent writes are blocked.
-                result["journal_error"] = "Не удалось сохранить итог; требуется ручная сверка журнала."
-            audit.info("AUTONOMOUS ad_minus campaign=%s nm=%s status=%s", campaign_id, nm_id, result["status"])
+            result = await _write_minus_journal(day, campaign_id, nm_id, journal)
             return {**report, **result}
     except (WBError, auto_ads.PolicyError) as e:
         return {"status": "blocked", "error": str(e)}
@@ -2576,6 +2749,8 @@ async def apply_change(confirmation_code: str) -> dict:
 
 async def _execute_pending_change(action: str, payload: dict, confirmation_code: str) -> dict:
     try:
+        if action == "ad_cleanup_rules":
+            return await _apply_rules(payload)
         if action == "feedback_answer":
             if not ENABLE_FEEDBACK_WRITE:
                 return {"error": "Запись ответов выключена."}
@@ -2770,10 +2945,12 @@ async def _owner_preflight_ad(action: str, p: dict) -> tuple[int, str]:
             raise auto_ads.PolicyError("Список минусов изменился.")
         end = _today()
         rows = await _read_autonomous_stats(cid, p["nm_id"], (end - timedelta(days=2)).isoformat(), end.isoformat())
-        targets = auto_ads.parse_targets(AUTONOMOUS_ADS_TARGETS) if AUTONOMOUS_ADS_TARGETS != "[]" else {}
-        profile = targets.get((cid, p["nm_id"]))
-        if profile:
-            safe = {r["phrase"] for r in auto_ads.plan(rows, base, profile)["candidates"]}
+        cfg = (await asyncio.to_thread(_configs)).get((cid, p["nm_id"]))
+        if cfg:
+            _check_cleanup_enabled()
+            if not cfg["enabled"]:
+                raise auto_ads.PolicyError("Чистка для связки отключена.")
+            safe = {r["phrase"] for r in auto_ads.plan(rows, base, cfg["profile"], cfg["rules"])["candidates"]}
         else:
             # Without a verified product profile, only unmistakable unrelated gift intent;
             # never infer season, age, audience, model or color from a campaign name.
@@ -2795,9 +2972,9 @@ async def _owner_preflight_ad(action: str, p: dict) -> tuple[int, str]:
 async def get_owner_action_policy() -> dict:
     """Читает действующие разрешения владельца; не включает и не изменяет их."""
     return {"enabled": ENABLE_OWNER_AUTONOMY, "allowed_actions": sorted(_OWNER_ACTIONS) if ENABLE_OWNER_AUTONOMY else [],
-            "require_explicit_confirmation": ["price_change", "card_changes", "complaints", "feedback_1_3"],
+            "require_explicit_confirmation": ["ad_cleanup_rules", "price_change", "card_changes", "complaints", "feedback_1_3"],
             "finance": "read_only", "withdrawals": "unavailable", "supplies": "read_only",
-            "limits": {"ad_action_group_per_campaign_per_day": 1, "new_minus_per_target_per_day": None, "max_minus_list": auto_ads.MAX_MINUS}}
+            "limits": {"non_minus_ad_action_group_per_campaign_per_day": 1, "minus_attempts_per_day": None, "new_minus_per_target_per_day": None, "max_minus_list": auto_ads.MAX_MINUS}}
 
 
 @mcp.tool()
@@ -2829,9 +3006,23 @@ async def owner_apply_prepared(confirmation_code: str) -> dict:
                 cid, group = await _owner_preflight_ad(action, p)
                 bucket, resource = _today().isoformat(), str(cid) + ":" + group
                 if action == "ad_minus":
-                    # Shared daily claim with the specialized cleanup tool.
-                    if not await asyncio.to_thread(_claim_auto_run, bucket, cid, p["nm_id"], {"owner_code": code, "base_minus": p["base_minus"], "wanted_minus": p["norm_queries"]}):
-                        raise auto_ads.PolicyError("Попытка автономной чистки уже была сегодня.")
+                    # Unique audit key per operation. The shared claim serializes both paths.
+                    resource += ":" + secrets.token_hex(12)
+                    async with _ad_minus_write_lock:
+                        journal = {"owner_code": code, "base_minus": p["base_minus"],
+                                   "wanted_minus": p["norm_queries"], "archived_removed": []}
+                        scoped = (cid, p["nm_id"]) in await asyncio.to_thread(_configs)
+                        if not await asyncio.to_thread(_owner_claim, bucket, resource, code, action):
+                            raise auto_ads.PolicyError("Не удалось записать операцию в журнал.")
+                        if not await asyncio.to_thread(_claim_auto_run, bucket, cid, p["nm_id"], journal):
+                            result = {"status": "blocked", "error": "Предыдущая запись ещё выполняется или не подтверждена."}
+                        else:
+                            result = await _write_minus_journal(bucket, cid, p["nm_id"], journal, repair=scoped)
+                        result["owner_verified"] = result["status"] == "verified" and not result.get("journal_error")
+                        await _owner_record(bucket, resource, result["status"], result)
+                        if result["owner_verified"]:
+                            result["status"] = "выполнено"
+                        return result
             if not await asyncio.to_thread(_owner_claim, bucket, resource, code, action):
                 raise auto_ads.PolicyError("Автономная попытка по этой операции уже была; проверь журнал.")
         except (WBError, auto_ads.PolicyError, TypeError, ValueError, KeyError) as e:
@@ -2842,9 +3033,6 @@ async def owner_apply_prepared(confirmation_code: str) -> dict:
                 row = await _owner_read_message(action, p["id"])
                 answer = row.get("answer")
                 result["owner_verified"] = isinstance(answer, dict) and answer.get("text") == p["text"]
-            elif action == "ad_minus":
-                result["owner_verified"] = result.get("status") == "выполнено" and not result.get("error")
-                await _record_auto_run(bucket, cid, p["nm_id"], "verified" if result["owner_verified"] else "uncertain", {"owner_code": code, "result": result})
             elif action == "ad_status":
                 result["owner_verified"] = (await _owner_advert(cid))["status"] == (9 if p["action"] == "start" else 11)
             elif action in ("ad_bid", "ad_bids"):

@@ -110,8 +110,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.fail_read=False
         self.fail_write_without_change=False
         async def fake_request(service, method, path, **kwargs):
-            if path == '/api/advert/v2/adverts':
-                return {'adverts':[{'id':1,'status':9,'nm_settings':[{'nm_id':2}]}]}
+            if path == '/api/advert/v3/adverts':
+                return {'adverts':[{'advertId':1,'status':9,'settings':{'placements':['search'],'paymentType':'cpm'},'nms':[{'nmId':2}]}]}
             if path == '/adv/v0/normquery/stats':
                 return {'stats':[{'advert_id':1,'nm_id':2,'stats':self.rows}]}
             if path == '/adv/v0/normquery/get-minus':
@@ -382,12 +382,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_ad_bid_bounds_and_daily_guard(self):
         s=self.server
         s.ENABLE_OWNER_AUTONOMY=True
-        a={"id":1,"status":9,"bid_type":"manual","nm_settings":[{"nm_id":2,"bids_kopecks":{"search":20000}}]}
+        a={"advertId":1,"status":9,"settings":{"placements":["search"],"paymentType":"cpm"},
+           "nms":[{"nmId":2,"bids":[{"type":"search","value":20000}]}]}
         writes=[]
         async def fake(service,method,path,**kwargs):
             if method=="GET": return {"adverts":[a]}
             writes.append(kwargs["body"])
-            a["nm_settings"][0]["bids_kopecks"]["search"]=kwargs["body"]["bids"][0]["nm_bids"][0]["bid_kopecks"]
+            a["nms"][0]["bids"][0]["value"]=kwargs["body"]["bids"][0]["nm_bids"][0]["bid_kopecks"]
             return {}
         s.wb_request=fake
         code,_=s._db_pending_add("ad_bid",{"advert_id":1,"nm_id":2,"placement":"search","bid_kopecks":999999})
@@ -417,6 +418,139 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("card_changes",p["allowed_actions"])
         self.assertEqual(p["finance"],"read_only")
         self.assertEqual(p["withdrawals"],"unavailable")
+
+    async def test_v3_pages_and_combined(self):
+        s=self.server
+        calls=[]
+        async def fake(service,method,path,**kw):
+            self.assertEqual(path,"/api/advert/v3/adverts")
+            calls.append(kw["params"])
+            return {"adverts":[{"advertId":len(calls),"status":9,"settings":{"paymentType":"cpm","placements":["combined"]},
+                "nms":[{"nmId":8,"bids":[{"type":"combined","value":23100}]}]}],
+                "next":"abc" if len(calls)==1 else ""}
+        s.wb_request=fake
+        out=await s.get_ad_campaigns()
+        self.assertEqual(len(out["campaigns"]),2)
+        self.assertEqual(calls[1]["next"],"abc")
+        self.assertEqual(out["campaigns"][0]["items"][0]["bid_search_rub"],231)
+        await s._get_adverts(ids=[3])
+        self.assertEqual(calls[-1],{"advertIds":"3"})
+        with self.assertRaises(s.WBError):
+            await s._get_adverts(ids=[1])
+
+    async def test_v4_cache_sync_and_live_agree(self):
+        s=self.server
+        orig=s.wb_request
+        day=s._today().isoformat()
+        async def fake(service,method,path,**kw):
+            if path!="/api/advert/v4/fullstats":
+                return await orig(service,method,path,**kw)
+            self.assertEqual(kw["params"]["advertIds"],"1")
+            return {"rows":[dict(advertId=1,nmId=2,date=day,placement=p,conversionType=t,currency="RUB",
+                                 views=30, clicks=3, sum=12.25, atbs=1, orders=1, shks=1, sumPrice=250)
+                    for p,t in [("search","direct"),("recommendations","direct"),
+                                ("search","multicard"),("search","associated")]]}
+        s.wb_request=fake
+        live=(await s.get_ad_stats(day,day,[1]))["total"]
+        self.assertEqual((live["views"],live["spend_rub"],live["orders"],live["orders_sum_rub"]),(60,24.5,4,1000))
+        s._stats_next=0
+        self.assertEqual((await s.sync_ads(1))["rows"],1)
+        db=(await s._ad_stats_from_db(day,day,[1],None,False))["total"]
+        self.assertEqual(db,live)
+
+    async def test_multiple_archive_batches_and_archived_candidate(self):
+        s=self.server
+        self.rows.append(row("набор брату"))
+        self.current.append("ещё архив")
+        original=s.wb_request
+        errors=["'archive', 'набор брату'", "'ещё архив'"]
+        async def fake(*args,**kw):
+            if args[2].endswith("set-minus") and errors:
+                self.error=s.WBError("400",status_code=400,detail="cannot exclude archived presets: "+errors.pop(0))
+            return await original(*args,**kw)
+        s.wb_request=fake
+        r=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(r["status"],"verified")
+        self.assertEqual(len(self.writes),3)
+        self.assertEqual(r["archived_skipped"],["набор брату"])
+        self.assertEqual(self.current,["already","синий подарочный набор"])
+
+    async def test_no_archive_only_deletion(self):
+        s=self.server
+        self.error=s.WBError("400",status_code=400,detail="cannot exclude archived presets: 'archive', 'синий подарочный набор'")
+        r=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(r["status"],"unchanged")
+        self.assertEqual(r["archived_removed"],[])
+        self.assertEqual(len(self.writes),1)
+
+    async def test_repeated_archive_stops(self):
+        s=self.server
+        original=s.wb_request
+        async def fake(*args,**kw):
+            if args[2].endswith("set-minus"):
+                self.error=s.WBError("400",status_code=400,detail="cannot exclude archived presets: 'archive'")
+            return await original(*args,**kw)
+        s.wb_request=fake
+        r=await s.autonomous_ad_minus_cleanup(1,2,True)
+        self.assertEqual(r["status"],"unchanged")
+        self.assertEqual(len(self.writes),2)
+
+    async def test_selective_same_day_archive_repair(self):
+        s=self.server
+        s.ENABLE_OWNER_AUTONOMY=True
+        self.error=s.WBError("400",status_code=400,detail="cannot exclude archived presets: 'archive'")
+        for phrase in ("набор брату", "шапка с бубоном"):
+            self.rows.append(row(phrase))
+            pre=await s.prepare_ad_minus(1,2,[phrase])
+            result=await s.owner_apply_prepared(pre["confirmation_code"])
+            self.assertTrue(result["owner_verified"])
+        self.assertEqual(self.current,["already","набор брату","шапка с бубоном"])
+        self.assertEqual(len((await s.get_owner_action_log())["runs"]),2)
+        self.assertEqual(len((await s.get_autonomous_ad_cleanup_log())["runs"]),2)
+
+    async def test_edit_restore_conflict_no_autonomous_enrollment(self):
+        s=self.server
+        s.ENABLE_OWNER_AUTONOMY=True
+        pre=await s.prepare_ad_cleanup_rules(1,2,keep=["Синий подарочный набор"])
+        stale=await s.prepare_ad_cleanup_rules(1,2,disabled=["sets"])
+        self.assertEqual(pre["preview"]["dry_run"]["candidates"],[])
+        self.assertEqual((await s.owner_apply_prepared(pre["confirmation_code"]))["state"],"forbidden")
+        self.assertEqual((await s.apply_change(pre["confirmation_code"]))["revision"],1)
+        self.assertIn("error",await s.apply_change(stale["confirmation_code"]))
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True,expected_revision=0))["status"],"blocked")
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2))["status"],"no_changes")
+        pre=await s.prepare_ad_cleanup_rules(1,2,restore_revision=0)
+        self.assertEqual((await s.apply_change(pre["confirmation_code"]))["revision"],2)
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2))["status"],"preview")
+        self.assertEqual(len((await s.get_ad_cleanup_rule_history(1,2))["versions"]),3)
+        self.assertEqual(self.writes,[])
+
+    async def test_add_and_disable_new_campaign(self):
+        s=self.server
+        s.AUTONOMOUS_ADS_TARGETS="[]"
+        self.assertIn("error",await s.prepare_ad_cleanup_rules(1,3,"winter_boy_denim"))
+        pre=await s.prepare_ad_cleanup_rules(1,2,"custom",disabled=["black","season"])
+        self.assertEqual((await s.get_autonomous_ad_policy())["targets"],[])
+        await s.apply_change(pre["confirmation_code"])
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2))["status"],"preview")
+        pre=await s.prepare_ad_cleanup_rules(1,2,enabled=False)
+        await s.apply_change(pre["confirmation_code"])
+        self.assertEqual((await s.autonomous_ad_minus_cleanup(1,2,True))["status"],"blocked")
+        self.assertEqual(self.writes,[])
+
+    def test_scheduled_rules(self):
+        yes=["наборы для мальчиков 14 лет","набор брату","шапка новогодняя","шапка на новый год",
+             "шапка с бубоном","шапка с помпоном без завязок","шапка и снуд осень","капор"]
+        no=["шапка 2027","шапка без большого помпона","шапка без бубона","шапка бини",
+            "набор шапка снуд","детская шапка осень зима","шапка без завязок"]
+        out=policy.plan([row(x) for x in yes+no],[],"winter_boy_denim")
+        self.assertEqual([x["phrase"] for x in out["candidates"]],yes)
+        self.assertEqual(policy.plan([row("шапка",atbs=1)],[],"custom",{"exclude":["шапка"]})["candidates"],[])
+        with self.assertRaises(policy.PolicyError):
+            policy.validate_rules("demi_boy_graphite",{"exclude":["Шапка для юноши"]})
+        self.assertEqual(len(policy.parse_targets(json.dumps([{"campaign_id":i,"nm_id":1,"profile":"custom"}
+                                                               for i in range(1,55)]))),54)
+
 
 if __name__ == '__main__':
     unittest.main()
